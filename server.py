@@ -92,6 +92,10 @@ _END_RE = re.compile(
     r"=== END step:\s*([a-zA-Z0-9_]+)\s*(?:\(([0-9.]+)s\))?\s*(?:stats=(.*))?==="
 )
 _SKIP_RE = re.compile(r"Skipping step:\s*([a-zA-Z0-9_]+)")
+_BATCH_RE = re.compile(r"Running parcel finder batch\s+(\d+)-(\d+)\s+of\s+(\d+)")
+_PROC_RE = re.compile(
+    r"processed=(\d+)/(\d+)(?:\s+id=(\d+))?\s+matched=(\d+)\s+parcels_written=(\d+)\s+errors=(\d+)\s+elapsed=([0-9.]+)s"
+)
 
 
 def utc_now() -> str:
@@ -474,6 +478,18 @@ class DeployerState:
             "finished_at": None,
             "duration_sec": 0,
             "steps": steps,
+            "progress": {
+                "done": 0,
+                "total": 0,
+                "percent": 0.0,
+                "matched": 0,
+                "parcels_written": 0,
+                "errors": 0,
+                "sec_per_item": None,
+                "eta_sec": None,
+                "current_id": None,
+                "recent": [],
+            },
             "summary": "Starting pipeline...",
         }
         with self.lock:
@@ -490,8 +506,64 @@ class DeployerState:
         self, run_obj: dict[str, Any], log_file: Path, args: list[str]
     ) -> None:
         t0 = time.monotonic()
+        batch_offset = 0
+        cum_matched = 0
+        cum_parcels = 0
+        cum_errors = 0
+        last_batch_matched = 0
+        last_batch_parcels = 0
+        last_batch_errors = 0
 
         def on_line(line: str) -> None:
+            nonlocal batch_offset, cum_matched, cum_parcels, cum_errors
+            nonlocal last_batch_matched, last_batch_parcels, last_batch_errors
+            clean = line.strip()
+            prog = run_obj["progress"]
+            if clean:
+                prog["recent"] = (prog["recent"] + [clean])[-5:]
+            run_obj["duration_sec"] = round(time.monotonic() - t0, 1)
+
+            m_batch = _BATCH_RE.search(line)
+            if m_batch:
+                if batch_offset > 0 or last_batch_matched or last_batch_parcels or last_batch_errors:
+                    cum_matched += last_batch_matched
+                    cum_parcels += last_batch_parcels
+                    cum_errors += last_batch_errors
+                last_batch_matched = 0
+                last_batch_parcels = 0
+                last_batch_errors = 0
+                batch_offset = int(m_batch.group(1)) - 1
+                prog["total"] = int(m_batch.group(3))
+                run_obj["summary"] = f"Matching parcels ({batch_offset}/{prog['total']})"
+                return
+
+            m_proc = _PROC_RE.search(line)
+            if m_proc:
+                b_done = int(m_proc.group(1))
+                b_total = int(m_proc.group(2))
+                cur_id = m_proc.group(3)
+                last_batch_matched = int(m_proc.group(4))
+                last_batch_parcels = int(m_proc.group(5))
+                last_batch_errors = int(m_proc.group(6))
+
+                total = prog["total"] or b_total
+                done = min(total, batch_offset + b_done)
+                elapsed = max(0.1, time.monotonic() - t0)
+                sec_per = round(elapsed / max(1, done), 2)
+                eta = int(max(0, total - done) * sec_per) if total > done else 0
+
+                prog["done"] = done
+                prog["total"] = total
+                prog["percent"] = round((done / total) * 100.0, 1) if total else 0.0
+                prog["matched"] = cum_matched + last_batch_matched
+                prog["parcels_written"] = cum_parcels + last_batch_parcels
+                prog["errors"] = cum_errors + last_batch_errors
+                prog["sec_per_item"] = sec_per
+                prog["eta_sec"] = eta
+                prog["current_id"] = int(cur_id) if cur_id else None
+                run_obj["summary"] = f"Matching {done}/{total} ({prog['percent']}%)"
+                return
+
             m_start = _START_RE.search(line)
             if m_start:
                 step = m_start.group(1)

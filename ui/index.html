@@ -199,9 +199,35 @@
     .mode-card b { font-size: 13px; }
     .mode-card span { font-size: 12px; color: var(--muted); }
 
-    /* Live progress bar (only visible when running or after a run) */
+    /* Live progress bar + stats */
     .progress-wrap {
       margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    .pbar-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; }
+    .pbar-track {
+      height: 8px; border-radius: 999px; background: var(--subtle);
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .pbar-fill {
+      height: 100%; border-radius: 999px; background: var(--accent);
+      width: 0%; transition: width 0.4s ease;
+    }
+    .pbar-fill.done { background: var(--ok); }
+    .pbar-fill.failed { background: var(--err); }
+    .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+    @media (max-width: 580px) { .stat-grid { grid-template-columns: repeat(2, 1fr); } }
+    .stat-box {
+      padding: 10px 12px; border-radius: 9px;
+      background: var(--subtle); border: 1px solid var(--border);
+    }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-val { font-size: 15px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .live-tail {
+      padding: 10px 12px; border-radius: 9px;
+      background: var(--log-bg); color: var(--log-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px; line-height: 1.5; max-height: 110px; overflow: hidden;
     }
     .progress-steps {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
@@ -431,7 +457,18 @@
         </div>
 
         <div class="progress-wrap" id="progressWrap" style="display:none;">
+          <div id="pbarSection" style="display:none;">
+            <div class="pbar-head">
+              <strong id="pbarLabel">Starting…</strong>
+              <span class="sub mono" id="pbarPct">0%</span>
+            </div>
+            <div class="pbar-track" style="margin-top:6px;">
+              <div class="pbar-fill" id="pbarFill"></div>
+            </div>
+          </div>
+          <div class="stat-grid" id="statGrid" style="display:none;"></div>
           <div class="progress-steps" id="progressSteps"></div>
+          <div class="live-tail" id="liveTail" style="display:none;"></div>
         </div>
       </div>
     </div>
@@ -495,6 +532,16 @@
     let logTarget = { type: 'journal', id: 'landgis-backend', label: 'Backend API' };
     let lastRawLog = '';
     let toastTimer = null;
+
+    function fmtDur(sec) {
+      if (sec == null || !isFinite(sec)) return '—';
+      sec = Math.max(0, Math.round(sec));
+      if (sec < 60) return sec + 's';
+      const m = Math.floor(sec / 60), s = sec % 60;
+      if (m < 60) return `${m}m ${s}s`;
+      const h = Math.floor(m / 60), rm = m % 60;
+      return `${h}h ${rm}m`;
+    }
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -637,6 +684,47 @@
       const wrap = document.getElementById('progressWrap');
       if (lastPipe && lastPipe.steps) {
         wrap.style.display = '';
+        const pr = lastPipe.progress || {};
+        const hasCounts = pr.total > 0;
+        const pbarSec = document.getElementById('pbarSection');
+        const statGrid = document.getElementById('statGrid');
+        const liveTail = document.getElementById('liveTail');
+
+        if (hasCounts) {
+          pbarSec.style.display = '';
+          statGrid.style.display = '';
+          const pct = lastPipe.status === 'done' ? 100 : (pr.percent || 0);
+          document.getElementById('pbarLabel').textContent =
+            lastPipe.status === 'running'
+              ? `Listing #${pr.current_id || '…'} · ${pr.done} of ${pr.total}`
+              : `Completed ${pr.done} of ${pr.total}`;
+          document.getElementById('pbarPct').textContent = `${pct}%`;
+          const fill = document.getElementById('pbarFill');
+          fill.style.width = `${pct}%`;
+          fill.className = 'pbar-fill' + (lastPipe.status === 'done' ? ' done' : lastPipe.status === 'failed' ? ' failed' : '');
+
+          statGrid.innerHTML = `
+            <div class="stat-box"><div class="stat-label">Matched</div><div class="stat-val">${pr.matched || 0} <span class="sub">(${pr.parcels_written || 0} parcels)</span></div></div>
+            <div class="stat-box"><div class="stat-label">Speed</div><div class="stat-val">${pr.sec_per_item != null ? pr.sec_per_item + 's / ad' : '—'}</div></div>
+            <div class="stat-box"><div class="stat-label">Elapsed</div><div class="stat-val">${fmtDur(lastPipe.duration_sec)}</div></div>
+            <div class="stat-box"><div class="stat-label">ETA</div><div class="stat-val">${lastPipe.status === 'running' ? fmtDur(pr.eta_sec) : 'Done'}</div></div>
+          `;
+        } else {
+          pbarSec.style.display = 'none';
+          statGrid.style.display = 'none';
+        }
+
+        if (pr.recent && pr.recent.length > 0 && lastPipe.status === 'running') {
+          liveTail.style.display = '';
+          liveTail.innerHTML = pr.recent.map(l => {
+            const { cls, tag } = classifyLogLine(l);
+            const badge = tag ? `<span class="log-tag ${cls}">${tag}</span>` : '';
+            return `<span class="log-line ${cls}">${badge}${esc(l)}</span>`;
+          }).join('');
+        } else {
+          liveTail.style.display = 'none';
+        }
+
         document.getElementById('progressSteps').innerHTML = Object.entries(STEP_NAMES).map(([k, label]) => {
           const st = lastPipe.steps[k] || { status: 'pending' };
           return `<div class="p-step ${esc(st.status)}">
