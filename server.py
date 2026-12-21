@@ -553,6 +553,7 @@ class DeployerState:
                 headers={
                     "Content-Type": "application/json",
                     "X-Purge-Token": token,
+                    "User-Agent": "land-gis-deployer/1.0",
                 },
                 method="POST",
             )
