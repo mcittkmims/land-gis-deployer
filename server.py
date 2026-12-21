@@ -766,6 +766,115 @@ WantedBy=timers.target
 
         return {"ok": True, "schedule": self.get_schedule()}
 
+    def detect_external_pipeline(self) -> dict[str, Any] | None:
+        """If a pipeline container is running (e.g. survived a deployer restart or timer),
+        synthesize a live active_pipeline object directly from `podman logs`."""
+        rc, out = run_cmd(
+            [
+                "podman",
+                "ps",
+                "--filter",
+                "name=landgis-pipeline-",
+                "--format",
+                "{{.Names}}|{{.RunningFor}}",
+            ],
+            timeout=5,
+        )
+        if rc != 0 or not out.strip():
+            return None
+        first = out.strip().splitlines()[0]
+        cname = first.split("|", 1)[0].strip()
+        if not cname:
+            return None
+
+        _, logs = run_cmd(["podman", "logs", "--tail", "300", cname], timeout=8)
+        steps = {
+            s: {"status": "pending", "duration_sec": None, "stats": ""}
+            for s in PIPELINE_STEPS
+        }
+        prog: dict[str, Any] = {
+            "done": 0,
+            "total": 0,
+            "percent": 0.0,
+            "matched": 0,
+            "parcels_written": 0,
+            "errors": 0,
+            "sec_per_item": None,
+            "eta_sec": None,
+            "current_id": None,
+            "recent": [],
+        }
+        batch_offset = 0
+        cum_matched = cum_parcels = cum_errors = 0
+        last_bm = last_bp = last_be = 0
+        elapsed = 0.0
+        summary = f"Running ({cname})"
+
+        for line in logs.splitlines():
+            clean = line.strip()
+            if clean:
+                prog["recent"] = (prog["recent"] + [clean])[-5:]
+            m_b = _BATCH_RE.search(line)
+            if m_b:
+                if batch_offset > 0 or last_bm or last_bp or last_be:
+                    cum_matched += last_bm
+                    cum_parcels += last_bp
+                    cum_errors += last_be
+                last_bm = last_bp = last_be = 0
+                batch_offset = int(m_b.group(1)) - 1
+                prog["total"] = int(m_b.group(3))
+                steps["find_parcels"]["status"] = "running"
+                continue
+            m_p = _PROC_RE.search(line)
+            if m_p:
+                b_done = int(m_p.group(1))
+                b_total = int(m_p.group(2))
+                cur_id = m_p.group(3)
+                last_bm = int(m_p.group(4))
+                last_bp = int(m_p.group(5))
+                last_be = int(m_p.group(6))
+                elapsed = float(m_p.group(7))
+                total = prog["total"] or b_total
+                done = min(total, batch_offset + b_done)
+                sec_per = round(elapsed / max(1, b_done), 2)
+                eta = int(max(0, total - done) * sec_per) if total > done else 0
+                prog["done"] = done
+                prog["total"] = total
+                prog["percent"] = round((done / total) * 100.0, 1) if total else 0.0
+                prog["matched"] = cum_matched + last_bm
+                prog["parcels_written"] = cum_parcels + last_bp
+                prog["errors"] = cum_errors + last_be
+                prog["sec_per_item"] = sec_per
+                prog["eta_sec"] = eta
+                prog["current_id"] = int(cur_id) if cur_id else None
+                steps["find_parcels"]["status"] = "running"
+                summary = f"Matching {done}/{total} ({prog['percent']}%)"
+                continue
+            m_s = _START_RE.search(line)
+            if m_s and m_s.group(1) in steps:
+                steps[m_s.group(1)]["status"] = "running"
+                continue
+            m_e = _END_RE.search(line)
+            if m_e and m_e.group(1) in steps:
+                steps[m_e.group(1)]["status"] = "done"
+                if m_e.group(2):
+                    steps[m_e.group(1)]["duration_sec"] = float(m_e.group(2))
+                continue
+            m_k = _SKIP_RE.search(line)
+            if m_k and m_k.group(1) in steps:
+                steps[m_k.group(1)]["status"] = "skipped"
+
+        return {
+            "id": cname,
+            "kind": "pipeline",
+            "trigger": "active",
+            "status": "running",
+            "duration_sec": round(elapsed, 1),
+            "steps": steps,
+            "progress": prog,
+            "summary": summary,
+        }
+
     def poll_loop(self) -> None:
         while True:
             time.sleep(POLL_INTERVAL_SEC)
@@ -836,7 +945,7 @@ class Handler(BaseHTTPRequestHandler):
                     "services": STATE.service_statuses(),
                     "schedule": STATE.get_schedule(),
                     "active_deploy": STATE.active_deploy,
-                    "active_pipeline": STATE.active_pipeline,
+                    "active_pipeline": STATE.active_pipeline or STATE.detect_external_pipeline(),
                     "runs": STATE.runs[:30],
                 }
             )
