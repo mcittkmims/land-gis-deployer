@@ -3,30 +3,34 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Land GIS — Deployer &amp; Pipeline Control</title>
+  <title>Land GIS — Server Control</title>
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #f6f7f9;
+      --bg: #f8fafc;
       --card: #ffffff;
-      --border: #e2e5ea;
-      --text: #111827;
-      --muted: #6b7280;
+      --subtle: #f1f5f9;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
       --accent: #2563eb;
-      --ok: #15803d;
-      --warn: #b45309;
-      --err: #b91c1c;
-      --code-bg: #0f172a;
-      --code-fg: #e2e8f0;
+      --accent-hover: #1d4ed8;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+      --log-bg: #0f172a;
+      --log-fg: #cbd5e1;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0b0f14;
-        --card: #121821;
-        --border: #232d3b;
-        --text: #f3f4f6;
-        --muted: #9ca3af;
+        --bg: #0b0e14;
+        --card: #131820;
+        --subtle: #1a212c;
+        --border: #232c3b;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
         --accent: #3b82f6;
+        --accent-hover: #2563eb;
         --ok: #22c55e;
         --warn: #f59e0b;
         --err: #ef4444;
@@ -35,261 +39,430 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
       background: var(--bg);
       color: var(--text);
-      line-height: 1.45;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
-    .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-    header {
-      display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
-      justify-content: space-between; margin-bottom: 20px;
+    .wrap { max-width: 820px; margin: 0 auto; padding: 28px 20px 64px; }
+
+    /* Top bar */
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; margin-bottom: 24px; flex-wrap: wrap;
     }
-    h1 { font-size: 20px; margin: 0; font-weight: 600; }
-    .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; margin-bottom: 16px; }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+    .health-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 12px; color: var(--muted); padding: 4px 10px;
+      background: var(--card); border: 1px solid var(--border); border-radius: 999px;
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .dot.ok { background: var(--ok); }
+    .dot.run { background: var(--accent); animation: pulse 1.4s infinite; }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    /* Tabs */
+    .tabs {
+      display: inline-flex; gap: 4px; padding: 4px;
+      background: var(--subtle); border-radius: 10px; margin-bottom: 24px;
+    }
+    .tab {
+      border: 0; background: transparent; color: var(--muted);
+      font: inherit; font-size: 14px; font-weight: 500;
+      padding: 7px 16px; border-radius: 7px; cursor: pointer;
+    }
+    .tab.active { background: var(--card); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    /* Cards & Layout */
+    .stack { display: flex; flex-direction: column; gap: 18px; }
     .card {
       background: var(--card); border: 1px solid var(--border);
-      border-radius: 10px; padding: 16px;
+      border-radius: 14px; padding: 22px;
     }
-    .card h2 { font-size: 14px; font-weight: 600; margin: 0 0 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-    .btns { display: flex; flex-wrap: wrap; gap: 8px; }
-    button {
-      font: inherit; font-size: 13px; font-weight: 500;
-      padding: 7px 12px; border-radius: 7px; border: 1px solid var(--border);
-      background: var(--card); color: var(--text); cursor: pointer;
-    }
-    button:hover { border-color: var(--accent); }
-    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-    button.danger { border-color: var(--err); color: var(--err); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .pill {
-      display: inline-flex; align-items: center; gap: 6px;
-      font-size: 12px; font-weight: 500; padding: 3px 9px; border-radius: 999px;
-      border: 1px solid var(--border);
-    }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-    .dot.active, .dot.done { background: var(--ok); }
-    .dot.running { background: var(--accent); }
-    .dot.failed, .dot.inactive { background: var(--err); }
+    .card-title { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+    .muted { color: var(--muted); font-size: 13px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-    .svc-list { display: grid; gap: 8px; }
-    .svc { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; }
-    .steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 12px 0; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+
+    /* Buttons */
+    button.btn {
+      font: inherit; font-size: 14px; font-weight: 500;
+      padding: 9px 16px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--card); color: var(--text);
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    }
+    button.btn:hover:not(:disabled) { border-color: var(--accent); }
+    button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.btn.danger { border-color: var(--err); color: var(--err); }
+    button.btn.sm { font-size: 13px; padding: 6px 12px; }
+    button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .link-btn {
+      background: none; border: 0; color: var(--muted); font: inherit; font-size: 13px;
+      cursor: pointer; padding: 4px 8px; border-radius: 6px;
+    }
+    .link-btn:hover { color: var(--text); background: var(--subtle); }
+
+    /* Services list */
+    .svc-row {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 0; border-bottom: 1px solid var(--border);
+    }
+    .svc-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .svc-row:first-child { padding-top: 4px; }
+    .svc-left { display: flex; align-items: center; gap: 10px; }
+    .svc-name { font-size: 14px; font-weight: 500; }
+
+    /* Mode selector for Pipeline */
+    .modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 16px 0; }
+    .mode {
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px;
+      cursor: pointer; transition: border-color 0.15s, background 0.15s;
+    }
+    .mode:hover { border-color: var(--accent); }
+    .mode.selected { border-color: var(--accent); background: rgba(59,130,246,0.08); }
+    .mode b { display: block; font-size: 14px; margin-bottom: 3px; }
+    .mode span { font-size: 12px; color: var(--muted); }
+
+    /* Stepper */
+    .stepper {
+      display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 16px;
+    }
+    @media (max-width: 640px) { .stepper { grid-template-columns: repeat(2, 1fr); } }
     .step {
-      border: 1px solid var(--border); border-radius: 8px; padding: 10px;
-      display: flex; flex-direction: column; gap: 4px;
+      padding: 10px 12px; border-radius: 9px; background: var(--subtle);
+      border: 1px solid transparent;
     }
     .step.running { border-color: var(--accent); }
     .step.done { border-color: var(--ok); }
     .step.failed { border-color: var(--err); }
-    .opts { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 12px; font-size: 13px; }
-    .opts label { display: inline-flex; align-items: center; gap: 6px; }
-    .opts input[type="number"] {
-      width: 84px; padding: 4px 8px; border-radius: 6px;
-      border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    .step-label { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    .step-meta { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+    /* Disclosure */
+    details { margin-top: 14px; }
+    summary { cursor: pointer; font-size: 13px; color: var(--muted); user-select: none; }
+    summary:hover { color: var(--text); }
+    .tool-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+
+    /* Logs */
+    .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+    .pill {
+      font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--card); color: var(--muted);
+      cursor: pointer;
     }
+    .pill.active { background: var(--accent); border-color: var(--accent); color: #fff; }
     pre {
-      margin: 0; padding: 12px; border-radius: 8px;
-      background: var(--code-bg); color: var(--code-fg);
+      margin: 0; padding: 14px; border-radius: 10px;
+      background: var(--log-bg); color: var(--log-fg);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px; overflow: auto; max-height: 360px; white-space: pre-wrap;
+      font-size: 12px; line-height: 1.5; overflow: auto; max-height: 440px; white-space: pre-wrap;
     }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); }
-    tr.clickable { cursor: pointer; }
-    tr.clickable:hover { background: rgba(59, 130, 246, 0.08); }
-    .muted { color: var(--muted); }
+    .run-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 12px; border-radius: 8px; cursor: pointer;
+      border-bottom: 1px solid var(--border);
+    }
+    .run-item:last-child { border-bottom: 0; }
+    .run-item:hover { background: var(--subtle); }
+    .toast {
+      margin-top: 12px; font-size: 13px; padding: 10px 12px;
+      border-radius: 8px; background: var(--subtle); display: none;
+    }
+    .toast.show { display: block; }
+    input[type="number"] {
+      width: 96px; padding: 6px 10px; border-radius: 8px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text); font: inherit; font-size: 13px;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <header>
-      <div>
-        <h1 id="title">Land GIS — Deployer</h1>
-        <div class="sub" id="subtitle">Loading server status…</div>
+    <div class="topbar">
+      <div class="brand">
+        <h1>Land GIS</h1>
+        <span class="health-badge" id="overallBadge">
+          <span class="dot"></span><span>Connecting…</span>
+        </span>
       </div>
-      <div class="btns">
-        <button id="autopollBtn" onclick="toggleAutoPoll()">Auto-poll: …</button>
-        <button onclick="refresh(true)">Fetch Git</button>
-        <button class="primary" onclick="deploy('auto')">Sync &amp; Deploy Changes</button>
-      </div>
-    </header>
-
-    <div class="grid">
-      <div class="card">
-        <h2>Git &amp; Deployments</h2>
-        <div id="gitBox" class="mono" style="margin-bottom:12px;">Loading…</div>
-        <div class="btns">
-          <button onclick="deploy('backend')">Rebuild Backend</button>
-          <button onclick="deploy('pipeline')">Rebuild Pipeline</button>
-          <button onclick="deploy('all')">Rebuild Both</button>
-          <button onclick="purgeCache()">Purge CF Cache</button>
-        </div>
-        <div id="deployMsg" class="sub" style="margin-top:10px;"></div>
-      </div>
-
-      <div class="card">
-        <h2>Services</h2>
-        <div id="servicesBox" class="svc-list">Loading…</div>
+      <div class="tabs" role="tablist">
+        <button class="tab active" onclick="showTab('overview', this)">Overview</button>
+        <button class="tab" onclick="showTab('pipeline', this)">Pipeline</button>
+        <button class="tab" onclick="showTab('logs', this)">Logs</button>
       </div>
     </div>
 
-    <div class="card" style="margin-bottom:16px;">
-      <div class="row" style="margin-bottom:8px;">
-        <h2 style="margin:0;">Pipeline Control &amp; Progress</h2>
-        <div id="pipelineStatusPill" class="pill"><span class="dot"></span><span>Idle</span></div>
+    <!-- TAB 1: OVERVIEW -->
+    <div id="tab-overview" class="panel active">
+      <div class="stack">
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="card-title" id="deployHeading">Checking version…</div>
+              <div class="muted" id="deploySub"></div>
+            </div>
+            <button class="btn primary" id="syncBtn" onclick="deploy('auto')">Deploy updates</button>
+          </div>
+          <div id="deployToast" class="toast"></div>
+          <details>
+            <summary>Manual actions &amp; auto-deploy settings</summary>
+            <div class="tool-row">
+              <button class="btn sm" id="autoPollBtn" onclick="toggleAutoPoll()">Auto-deploy: ON</button>
+              <button class="btn sm" onclick="deploy('backend')">Rebuild API</button>
+              <button class="btn sm" onclick="deploy('pipeline')">Rebuild Pipeline</button>
+              <button class="btn sm" onclick="purgeCache()">Clear Cloudflare Cache</button>
+            </div>
+          </details>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:8px;">Services</div>
+          <div id="servicesList"></div>
+        </div>
       </div>
-      <div class="opts">
-        <label><input type="checkbox" id="optSkipCollect"> Skip scrape (collect)</label>
-        <label><input type="checkbox" id="optSkipFinder"> Skip parcel finder</label>
-        <label><input type="checkbox" id="optSkipDedup"> Skip deduplication</label>
-        <label><input type="checkbox" id="optTextOnly" checked> Text/GPS only</label>
-        <label>Finder limit: <input type="number" id="optLimit" placeholder="all" min="1"></label>
-      </div>
-      <div class="btns" style="margin-bottom:8px;">
-        <button class="primary" id="runPipeBtn" onclick="startPipeline()">Run Pipeline Now</button>
-        <button class="danger" id="stopPipeBtn" onclick="stopPipeline()" disabled>Stop Running Pipeline</button>
-      </div>
-      <div id="stepsBox" class="steps"></div>
     </div>
 
-    <div class="grid">
-      <div class="card">
-        <h2>Run History</h2>
-        <table>
-          <thead><tr><th>Run</th><th>Status</th><th>Summary</th><th>Time</th></tr></thead>
-          <tbody id="runsBody"></tbody>
-        </table>
-      </div>
-      <div class="card">
-        <div class="row" style="margin-bottom:8px;">
-          <h2 id="logTitle" style="margin:0;">Logs</h2>
-          <button onclick="refreshLog()">Refresh Log</button>
+    <!-- TAB 2: PIPELINE -->
+    <div id="tab-pipeline" class="panel">
+      <div class="stack">
+        <div class="card">
+          <div class="row">
+            <div>
+              <div class="card-title">Data Pipeline</div>
+              <div class="muted" id="pipeSubtitle">Runs automatically every day at 03:00.</div>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn primary" id="startPipeBtn" onclick="startPipeline()">Start run</button>
+              <button class="btn danger" id="stopPipeBtn" onclick="stopPipeline()" style="display:none;">Stop</button>
+            </div>
+          </div>
+
+          <div class="modes">
+            <div class="mode selected" data-mode="full" onclick="selectMode('full')">
+              <b>Full daily update</b>
+              <span>Scrape portals, load ads, match parcels &amp; deduplicate</span>
+            </div>
+            <div class="mode" data-mode="finder" onclick="selectMode('finder')">
+              <b>Match parcels only</b>
+              <span>Run parcel finder on unmatched ads without scraping</span>
+            </div>
+            <div class="mode" data-mode="scrape" onclick="selectMode('scrape')">
+              <b>Scrape &amp; load only</b>
+              <span>Fast refresh of listings &amp; price drops, skip parcel finder</span>
+            </div>
+          </div>
+
+          <div class="row" style="margin-top:4px;">
+            <label class="muted" style="display:inline-flex;align-items:center;gap:8px;">
+              Limit parcel matching (optional):
+              <input type="number" id="finderLimit" placeholder="all" min="1" />
+            </label>
+          </div>
+
+          <div class="stepper" id="stepper"></div>
         </div>
-        <pre id="logBox">Select a run or service log to inspect.</pre>
+      </div>
+    </div>
+
+    <!-- TAB 3: LOGS -->
+    <div id="tab-logs" class="panel">
+      <div class="stack">
+        <div class="card">
+          <div class="row" style="margin-bottom:12px;">
+            <div class="card-title" id="logHeader" style="margin:0;">Service Logs</div>
+            <button class="link-btn" onclick="refreshLog()">Refresh</button>
+          </div>
+          <div class="pills" id="servicePills">
+            <button class="pill active" onclick="pickJournal('landgis-backend', this)">Backend API</button>
+            <button class="pill" onclick="pickJournal('landgis-db', this)">Database</button>
+            <button class="pill" onclick="pickJournal('landgis-cloudflared', this)">Cloudflare Tunnel</button>
+            <button class="pill" onclick="pickJournal('landgis-pipeline', this)">Nightly Pipeline</button>
+          </div>
+          <pre id="logOutput">Loading…</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-title" style="margin-bottom:8px;">Recent Runs</div>
+          <div id="runsList"></div>
+        </div>
       </div>
     </div>
   </div>
 
   <script>
     let state = null;
-    let selectedLog = null; // { type: 'run'|'journal', id: string }
+    let selectedMode = 'full';
+    let logTarget = { type: 'journal', id: 'landgis-backend', label: 'Backend API' };
+
+    const STEP_LABELS = {
+      collect: '1. Scrape',
+      load_listings: '2. Load',
+      find_parcels: '3. Match parcels',
+      deduplicate: '4. Deduplicate',
+      purge_cache: '5. Refresh cache',
+    };
+
+    const SVC_LABELS = {
+      'landgis-db': 'Database',
+      'landgis-backend': 'Backend API',
+      'landgis-cloudflared': 'Cloudflare Tunnel',
+      'landgis-pipeline-timer': 'Daily 03:00 Schedule',
+    };
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    }
 
     async function api(path, opts) {
       const r = await fetch(path, opts);
       return r.json();
     }
 
-    function esc(s) {
-      return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    function showTab(name, btn) {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('tab-' + name).classList.add('active');
+      if (name === 'logs') refreshLog();
+    }
+
+    function selectMode(mode) {
+      selectedMode = mode;
+      document.querySelectorAll('.mode').forEach(el => {
+        el.classList.toggle('selected', el.dataset.mode === mode);
+      });
+    }
+
+    function toast(msg) {
+      const el = document.getElementById('deployToast');
+      el.textContent = msg;
+      el.classList.toggle('show', Boolean(msg));
     }
 
     async function refresh(fetchGit = false) {
       state = await api('/api/status' + (fetchGit ? '?fetch=1' : ''));
       render();
-      if (selectedLog) await refreshLog();
+      if (document.getElementById('tab-logs').classList.contains('active')) {
+        await refreshLog();
+      }
     }
 
     function render() {
       if (!state) return;
-      document.getElementById('title').textContent = state.project + ' — Deployer';
-      document.getElementById('subtitle').textContent =
-        `Host: ${state.host} · Last git check: ${state.last_poll_at || 'never'}` +
-        (state.last_poll_error ? ` · Error: ${state.last_poll_error}` : '');
-      document.getElementById('autopollBtn').textContent =
-        `Auto-poll (${state.poll_interval_sec}s): ${state.auto_poll_enabled ? 'ON' : 'OFF'}`;
+      const allUp = state.services.every(s => s.active === 'active');
+      const badge = document.getElementById('overallBadge');
+      badge.innerHTML = allUp
+        ? '<span class="dot ok"></span><span>All systems running</span>'
+        : '<span class="dot err"></span><span>Service needs attention</span>';
 
+      // Overview: deploy card
       const g = state.git;
-      const behindText = g.behind > 0
-        ? `<span style="color:var(--warn);font-weight:600;">${g.behind} commit(s) behind origin/${esc(g.branch)}</span>`
-        : `<span style="color:var(--ok);">Up to date with origin/${esc(g.branch)}</span>`;
-      document.getElementById('gitBox').innerHTML =
-        `<div>HEAD: <b>${esc(g.head_sha)}</b> — ${esc(g.head_message)}</div>` +
-        `<div class="muted" style="margin-top:4px;">${behindText} (remote: ${esc(g.remote_sha)})</div>`;
+      const deploying = state.active_deploy;
+      if (deploying) {
+        document.getElementById('deployHeading').textContent = 'Deploying…';
+        document.getElementById('deploySub').textContent = deploying.summary;
+        document.getElementById('syncBtn').disabled = true;
+      } else {
+        document.getElementById('syncBtn').disabled = false;
+        document.getElementById('deployHeading').textContent = g.behind > 0
+          ? `${g.behind} new update${g.behind > 1 ? 's' : ''} available`
+          : 'Up to date';
+        document.getElementById('deploySub').textContent =
+          `${g.head_sha} — ${g.head_message}`;
+      }
+      document.getElementById('autoPollBtn').textContent =
+        `Auto-deploy: ${state.auto_poll_enabled ? 'ON' : 'OFF'}`;
 
-      document.getElementById('deployMsg').textContent = state.active_deploy
-        ? `Deploying (${state.active_deploy.target}): ${state.active_deploy.summary}`
-        : '';
-
-      document.getElementById('servicesBox').innerHTML = state.services.map(s => {
-        const cls = s.active === 'active' ? 'active' : 'inactive';
-        const logKey = s.key === 'landgis-pipeline-timer' ? 'landgis-pipeline' : s.key;
-        const canRestart = s.key !== 'landgis-pipeline-timer';
-        return `<div class="svc">
-          <div>
-            <span class="dot ${cls}" style="display:inline-block;margin-right:6px;"></span>
-            <b>${esc(s.label)}</b>
-            <span class="muted mono">(${esc(s.active)})</span>
+      // Services
+      document.getElementById('servicesList').innerHTML = state.services.map(s => {
+        const up = s.active === 'active';
+        const isTimer = s.key === 'landgis-pipeline-timer';
+        const logKey = isTimer ? 'landgis-pipeline' : s.key;
+        const label = SVC_LABELS[s.key] || s.label;
+        return `<div class="svc-row">
+          <div class="svc-left">
+            <span class="dot ${up ? 'ok' : 'err'}"></span>
+            <span class="svc-name">${esc(label)}</span>
           </div>
-          <div class="btns">
-            <button onclick="viewJournal('${esc(logKey)}')">Logs</button>
-            ${canRestart ? `<button onclick="restartSvc('${esc(s.key)}')">Restart</button>` : ''}
+          <div style="display:flex;align-items:center;gap:4px;">
+            <button class="link-btn" onclick="openServiceLogs('${esc(logKey)}','${esc(label)}')">Logs</button>
+            ${!isTimer ? `<button class="link-btn" onclick="restartSvc('${esc(s.key)}')">Restart</button>` : ''}
           </div>
         </div>`;
       }).join('');
 
-      const activePipe = state.active_pipeline || state.runs.find(r => r.kind === 'pipeline');
-      const isRunning = Boolean(state.active_pipeline);
-      document.getElementById('runPipeBtn').disabled = isRunning;
-      document.getElementById('stopPipeBtn').disabled = !isRunning;
-      const pill = document.getElementById('pipelineStatusPill');
-      if (isRunning) {
-        pill.innerHTML = `<span class="dot running"></span><span>${esc(state.active_pipeline.summary)}</span>`;
-      } else if (activePipe) {
-        pill.innerHTML = `<span class="dot ${esc(activePipe.status)}"></span><span>Last: ${esc(activePipe.status)} (${activePipe.duration_sec}s)</span>`;
-      } else {
-        pill.innerHTML = `<span class="dot"></span><span>No runs yet</span>`;
-      }
+      // Pipeline tab
+      const activePipe = state.active_pipeline;
+      const lastPipe = activePipe || state.runs.find(r => r.kind === 'pipeline');
+      document.getElementById('startPipeBtn').style.display = activePipe ? 'none' : '';
+      document.getElementById('stopPipeBtn').style.display = activePipe ? '' : 'none';
+      document.getElementById('pipeSubtitle').textContent = activePipe
+        ? activePipe.summary
+        : lastPipe
+          ? `Last run: ${lastPipe.status} (${lastPipe.duration_sec}s) · Next scheduled at 03:00`
+          : 'Runs automatically every day at 03:00.';
 
-      const steps = (activePipe && activePipe.steps) || {
+      const steps = (lastPipe && lastPipe.steps) || {
         collect: {status:'pending'}, load_listings: {status:'pending'},
         find_parcels: {status:'pending'}, deduplicate: {status:'pending'}, purge_cache: {status:'pending'}
       };
-      document.getElementById('stepsBox').innerHTML = Object.entries(steps).map(([name, info]) => `
-        <div class="step ${esc(info.status)}">
-          <div class="row">
-            <b style="font-size:13px;">${esc(name)}</b>
-            <span class="dot ${esc(info.status)}"></span>
-          </div>
-          <div class="muted mono">${esc(info.status)}${info.duration_sec != null ? ` · ${info.duration_sec}s` : ''}</div>
-          ${info.stats ? `<div class="mono muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(info.stats)}">${esc(info.stats)}</div>` : ''}
-        </div>
-      `).join('');
+      document.getElementById('stepper').innerHTML = Object.entries(STEP_LABELS).map(([k, label]) => {
+        const st = steps[k] || { status: 'pending' };
+        const dotCls = st.status === 'done' ? 'ok' : st.status === 'running' ? 'run' : st.status === 'failed' ? 'err' : '';
+        return `<div class="step ${esc(st.status)}">
+          <div class="step-label"><span class="dot ${dotCls}"></span>${esc(label)}</div>
+          <div class="step-meta">${esc(st.status)}${st.duration_sec != null ? ' · ' + st.duration_sec + 's' : ''}</div>
+        </div>`;
+      }).join('');
 
-      document.getElementById('runsBody').innerHTML = state.runs.map(r => `
-        <tr class="clickable" onclick="viewRun('${esc(r.id)}')">
-          <td class="mono">${esc(r.id)}</td>
-          <td><span class="pill"><span class="dot ${esc(r.status)}"></span>${esc(r.status)}</span></td>
-          <td>${esc(r.summary)}</td>
-          <td class="mono muted">${r.duration_sec ? r.duration_sec + 's' : '…'}</td>
-        </tr>
-      `).join('') || '<tr><td colspan="4" class="muted">No runs recorded yet.</td></tr>';
+      // Recent runs list in Logs tab
+      document.getElementById('runsList').innerHTML = state.runs.slice(0, 12).map(r => {
+        const dotCls = r.status === 'done' ? 'ok' : r.status === 'running' ? 'run' : 'err';
+        return `<div class="run-item" onclick="pickRun('${esc(r.id)}')">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <span class="dot ${dotCls}"></span>
+            <div style="min-width:0;">
+              <div style="font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(r.summary)}</div>
+              <div class="muted mono">${esc(r.id)}</div>
+            </div>
+          </div>
+          <span class="muted mono">${r.duration_sec ? r.duration_sec + 's' : 'running'}</span>
+        </div>`;
+      }).join('') || '<div class="muted">No runs recorded yet.</div>';
     }
 
     async function deploy(target) {
+      toast('Checking for updates…');
       const res = await api('/api/deploy', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ target })
       });
-      if (res.run) { selectedLog = { type: 'run', id: res.run.id }; }
+      if (res.error) toast(res.error);
+      else toast('Deployment started.');
       await refresh(false);
     }
 
     async function startPipeline() {
-      const lim = document.getElementById('optLimit').value.trim();
-      const res = await api('/api/pipeline/start', {
+      const lim = document.getElementById('finderLimit').value.trim();
+      const body = {
+        skip_collect: selectedMode === 'finder',
+        skip_finder: selectedMode === 'scrape',
+        skip_dedup: selectedMode === 'finder',
+        text_only: true,
+        finder_limit: lim ? Number(lim) : null,
+      };
+      await api('/api/pipeline/start', {
         method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({
-          skip_collect: document.getElementById('optSkipCollect').checked,
-          skip_finder: document.getElementById('optSkipFinder').checked,
-          skip_dedup: document.getElementById('optSkipDedup').checked,
-          text_only: document.getElementById('optTextOnly').checked,
-          finder_limit: lim ? Number(lim) : null,
-        })
+        body: JSON.stringify(body)
       });
-      if (res.run) { selectedLog = { type: 'run', id: res.run.id }; }
       await refresh(false);
     }
 
@@ -299,9 +472,9 @@
     }
 
     async function purgeCache() {
+      toast('Clearing Cloudflare cache…');
       const res = await api('/api/cache/purge', { method: 'POST' });
-      document.getElementById('deployMsg').textContent =
-        res.ok ? `Cloudflare cache purged (HTTP ${res.status})` : `Purge failed: ${res.error || res.body}`;
+      toast(res.ok ? 'Cloudflare cache cleared.' : `Cache clear failed: ${res.error || res.body}`);
     }
 
     async function toggleAutoPoll() {
@@ -313,30 +486,48 @@
     }
 
     async function restartSvc(key) {
+      toast(`Restarting ${SVC_LABELS[key] || key}…`);
       await api(`/api/service/${key}/restart`, { method: 'POST' });
+      toast('Restarted.');
       await refresh(false);
     }
 
-    function viewRun(id) { selectedLog = { type: 'run', id }; refreshLog(); }
-    function viewJournal(key) { selectedLog = { type: 'journal', id: key }; refreshLog(); }
+    function openServiceLogs(key, label) {
+      const tabBtn = document.querySelectorAll('.tab')[2];
+      showTab('logs', tabBtn);
+      logTarget = { type: 'journal', id: key, label };
+      document.querySelectorAll('#servicePills .pill').forEach(p => {
+        p.classList.toggle('active', p.textContent.trim().toLowerCase() === label.toLowerCase());
+      });
+      refreshLog();
+    }
+
+    function pickJournal(key, btn) {
+      document.querySelectorAll('#servicePills .pill').forEach(p => p.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      logTarget = { type: 'journal', id: key, label: btn ? btn.textContent : key };
+      refreshLog();
+    }
+
+    function pickRun(id) {
+      document.querySelectorAll('#servicePills .pill').forEach(p => p.classList.remove('active'));
+      logTarget = { type: 'run', id, label: id };
+      refreshLog();
+    }
 
     async function refreshLog() {
-      if (!selectedLog) return;
-      if (selectedLog.type === 'run') {
-        document.getElementById('logTitle').textContent = `Log: ${selectedLog.id}`;
-        const d = await api(`/api/runs/${selectedLog.id}/log?tail=300`);
-        document.getElementById('logBox').textContent = d.log || '(empty)';
-      } else {
-        document.getElementById('logTitle').textContent = `Journal: ${selectedLog.id}`;
-        const d = await api(`/api/journal/${selectedLog.id}?lines=150`);
-        document.getElementById('logBox').textContent = d.log || '(empty)';
-      }
-      const box = document.getElementById('logBox');
+      document.getElementById('logHeader').textContent = `Logs — ${logTarget.label}`;
+      const url = logTarget.type === 'run'
+        ? `/api/runs/${logTarget.id}/log?tail=250`
+        : `/api/journal/${logTarget.id}?lines=120`;
+      const d = await api(url);
+      const box = document.getElementById('logOutput');
+      box.textContent = d.log || '(no output yet)';
       box.scrollTop = box.scrollHeight;
     }
 
     refresh(false);
-    setInterval(() => refresh(false), 3000);
+    setInterval(() => refresh(false), 4000);
   </script>
 </body>
 </html>
