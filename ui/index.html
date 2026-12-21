@@ -227,7 +227,8 @@
       padding: 10px 12px; border-radius: 9px;
       background: var(--log-bg); color: var(--log-fg);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 11.5px; line-height: 1.5; max-height: 110px; overflow: hidden;
+      font-size: 12px; line-height: 1.55; max-height: 220px;
+      overflow-y: auto; white-space: pre-wrap; word-break: break-word;
     }
     .progress-steps {
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
@@ -468,7 +469,13 @@
           </div>
           <div class="stat-grid" id="statGrid" style="display:none;"></div>
           <div class="progress-steps" id="progressSteps"></div>
-          <div class="live-tail" id="liveTail" style="display:none;"></div>
+          <div id="liveTailWrap" style="display:none;">
+            <div class="pbar-head" style="margin-bottom:6px;">
+              <span class="sub">Live output</span>
+              <button class="btn ghost" style="padding:3px 8px;font-size:12px;" onclick="openLogs('landgis-pipeline','Pipeline')">Full logs →</button>
+            </div>
+            <div class="live-tail" id="liveTail"></div>
+          </div>
         </div>
       </div>
     </div>
@@ -668,8 +675,20 @@
       const lastPipe = activePipe || state.runs.find(r => r.kind === 'pipeline');
       document.getElementById('startBtn').style.display = activePipe ? 'none' : '';
       document.getElementById('stopBtn').style.display = activePipe ? '' : 'none';
+      const modeGrid = document.querySelector('.mode-grid');
+      if (activePipe) {
+        const inferred = activePipe.id.includes('finder') ? 'finder'
+          : activePipe.id.includes('scrape') ? 'scrape' : 'full';
+        setRunMode(inferred);
+        modeGrid.style.opacity = '0.6';
+        modeGrid.style.pointerEvents = 'none';
+      } else {
+        modeGrid.style.opacity = '1';
+        modeGrid.style.pointerEvents = '';
+      }
+      const modeTitle = runMode === 'finder' ? 'Match parcels' : runMode === 'scrape' ? 'Scrape only' : 'Full update';
       document.getElementById('runNowSub').textContent = activePipe
-        ? activePipe.summary
+        ? `${modeTitle} · ${activePipe.summary}`
         : lastPipe ? `Last run: ${lastPipe.status} (${lastPipe.duration_sec}s)` : 'Choose what to run';
 
       const errBanner = document.getElementById('pipeErrorBanner');
@@ -688,6 +707,7 @@
         const hasCounts = pr.total > 0;
         const pbarSec = document.getElementById('pbarSection');
         const statGrid = document.getElementById('statGrid');
+        const liveTailWrap = document.getElementById('liveTailWrap');
         const liveTail = document.getElementById('liveTail');
 
         if (hasCounts) {
@@ -715,14 +735,15 @@
         }
 
         if (pr.recent && pr.recent.length > 0 && lastPipe.status === 'running') {
-          liveTail.style.display = '';
+          liveTailWrap.style.display = '';
           liveTail.innerHTML = pr.recent.map(l => {
             const { cls, tag } = classifyLogLine(l);
             const badge = tag ? `<span class="log-tag ${cls}">${tag}</span>` : '';
             return `<span class="log-line ${cls}">${badge}${esc(l)}</span>`;
           }).join('');
+          liveTail.scrollTop = liveTail.scrollHeight;
         } else {
-          liveTail.style.display = 'none';
+          liveTailWrap.style.display = 'none';
         }
 
         document.getElementById('progressSteps').innerHTML = Object.entries(STEP_NAMES).map(([k, label]) => {
