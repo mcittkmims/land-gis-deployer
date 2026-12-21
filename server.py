@@ -535,10 +535,14 @@ class DeployerState:
             self.pipeline_lock.release()
 
     def stop_pipeline(self) -> dict[str, Any]:
-        rc, out = run_cmd(
-            ["podman", "stop", "-t", "10", PIPELINE_CONTAINER_NAME], timeout=20
-        )
-        return {"ok": rc == 0, "output": out}
+        outputs = []
+        ok = False
+        for cname in ("landgis-pipeline-full", "landgis-pipeline-scrape", "landgis-pipeline-finder", PIPELINE_CONTAINER_NAME):
+            rc, out = run_cmd(["podman", "stop", "-t", "10", cname], timeout=20)
+            if rc == 0:
+                ok = True
+                outputs.append(f"Stopped {cname}")
+        return {"ok": ok, "output": "\n".join(outputs) or "No active pipeline container"}
 
     def purge_cache(self) -> dict[str, Any]:
         env = load_env_file(PROD_ENV_FILE)
