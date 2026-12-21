@@ -53,6 +53,10 @@ BACKEND_SERVICE = os.environ.get("BACKEND_SERVICE", "landgis-backend.service")
 DB_SERVICE = os.environ.get("DB_SERVICE", "landgis-db.service")
 TUNNEL_SERVICE = os.environ.get("TUNNEL_SERVICE", "landgis-cloudflared.service")
 PIPELINE_TIMER = os.environ.get("PIPELINE_TIMER", "landgis-pipeline.timer")
+SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+TIMER_UNIT_FILE = SYSTEMD_USER_DIR / "landgis-pipeline.timer"
+PIPELINE_UNIT_FILE = SYSTEMD_USER_DIR / "landgis-pipeline.service"
+ALL_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 BACKEND_HEALTH_URL = os.environ.get(
     "BACKEND_HEALTH_URL", "http://127.0.0.1:8080/api/listings?size=1"
 )
@@ -573,6 +577,118 @@ class DeployerState:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def get_schedule(self) -> dict[str, Any]:
+        _, enabled_out = run_cmd(
+            ["systemctl", "--user", "is-enabled", PIPELINE_TIMER], timeout=5
+        )
+        enabled = enabled_out.strip() == "enabled"
+        _, next_out = run_cmd(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                PIPELINE_TIMER,
+                "--property=NextElapseUSecRealtime",
+            ],
+            timeout=5,
+        )
+        next_run = ""
+        if "=" in next_out:
+            next_run = next_out.split("=", 1)[1].strip()
+
+        days = list(ALL_DAYS)
+        run_time = "03:00"
+        if TIMER_UNIT_FILE.is_file():
+            txt = TIMER_UNIT_FILE.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r"^OnCalendar=(.+)$", txt, re.MULTILINE)
+            if m:
+                expr = m.group(1).strip()
+                tm = re.search(r"(\d{2}:\d{2})", expr)
+                if tm:
+                    run_time = tm.group(1)
+                day_part = expr.split()[0] if " " in expr else ""
+                parsed_days = [d for d in day_part.split(",") if d in ALL_DAYS]
+                if parsed_days:
+                    days = parsed_days
+
+        mode = "full"
+        if PIPELINE_UNIT_FILE.is_file():
+            stxt = PIPELINE_UNIT_FILE.read_text(encoding="utf-8", errors="replace")
+            if "--skip-finder" in stxt:
+                mode = "scrape"
+            elif "--skip-collect" in stxt:
+                mode = "finder"
+
+        return {
+            "enabled": enabled,
+            "time": run_time,
+            "days": days,
+            "mode": mode,
+            "next_run": next_run,
+        }
+
+    def save_schedule(self, body: dict[str, Any]) -> dict[str, Any]:
+        enabled = bool(body.get("enabled", True))
+        run_time = str(body.get("time", "03:00")).strip()
+        if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", run_time):
+            return {"error": "Invalid time format (use HH:MM)"}
+
+        raw_days = body.get("days", ALL_DAYS)
+        days = [d for d in ALL_DAYS if isinstance(raw_days, list) and d in raw_days]
+        mode = str(body.get("mode", "full"))
+        if mode not in ("full", "scrape", "finder"):
+            mode = "full"
+
+        if not days:
+            enabled = False
+
+        day_prefix = "" if len(days) == 7 or not days else ",".join(days) + " "
+        on_cal = f"{day_prefix}*-*-* {run_time}:00"
+
+        exec_args = (
+            "--skip-finder"
+            if mode == "scrape"
+            else "--skip-collect --skip-dedup --text-only"
+            if mode == "finder"
+            else "--text-only"
+        )
+
+        SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        PIPELINE_UNIT_FILE.write_text(
+            f"""[Unit]
+Description=Land GIS Scheduled Pipeline
+After=landgis-db.service
+
+[Service]
+Type=oneshot
+ExecStart={PIPELINE_SCRIPT} {exec_args}
+StandardOutput=journal
+StandardError=journal
+""",
+            encoding="utf-8",
+        )
+        TIMER_UNIT_FILE.write_text(
+            f"""[Unit]
+Description=Run Land GIS Scheduled Pipeline
+
+[Timer]
+OnCalendar={on_cal}
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+""",
+            encoding="utf-8",
+        )
+        run_cmd(["systemctl", "--user", "daemon-reload"], timeout=10)
+        if enabled:
+            run_cmd(["systemctl", "--user", "enable", "--now", PIPELINE_TIMER], timeout=10)
+        else:
+            run_cmd(["systemctl", "--user", "disable", "--now", PIPELINE_TIMER], timeout=10)
+
+        return {"ok": True, "schedule": self.get_schedule()}
+
     def poll_loop(self) -> None:
         while True:
             time.sleep(POLL_INTERVAL_SEC)
@@ -641,6 +757,7 @@ class Handler(BaseHTTPRequestHandler):
                     "last_poll_error": STATE.last_poll_error,
                     "git": STATE.git_info(fetch=fetch),
                     "services": STATE.service_statuses(),
+                    "schedule": STATE.get_schedule(),
                     "active_deploy": STATE.active_deploy,
                     "active_pipeline": STATE.active_pipeline,
                     "runs": STATE.runs[:30],
@@ -708,6 +825,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/autopoll":
             STATE.auto_poll_enabled = bool(body.get("enabled", True))
             self._send_json({"auto_poll_enabled": STATE.auto_poll_enabled})
+            return
+
+        if path == "/api/schedule":
+            res = STATE.save_schedule(body)
+            self._send_json(res, 200 if "error" not in res else 400)
             return
 
         if path.startswith("/api/service/") and path.endswith("/restart"):
