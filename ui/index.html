@@ -677,8 +677,13 @@
       document.getElementById('stopBtn').style.display = activePipe ? '' : 'none';
       const modeGrid = document.querySelector('.mode-grid');
       if (activePipe) {
-        const inferred = activePipe.id.includes('finder') ? 'finder'
-          : activePipe.id.includes('scrape') ? 'scrape' : 'full';
+        const args = activePipe.args || [];
+        const inferred =
+          (activePipe.id.includes('finder') || (args.includes('--skip-collect') && !args.includes('--skip-finder')))
+            ? 'finder'
+            : (activePipe.id.includes('scrape') || args.includes('--skip-finder'))
+              ? 'scrape'
+              : 'full';
         setRunMode(inferred);
         modeGrid.style.opacity = '0.6';
         modeGrid.style.pointerEvents = 'none';
