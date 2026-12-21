@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Land GIS CD Deployer & Pipeline Control Server.
+
+Zero-dependency Python 3 stdlib server meant to run on a private Tailscale /
+localhost interface. Polls a Git repository for pushes to main, selectively
+rebuilds & restarts backend and pipeline Podman containers, and provides a web
+UI for manual deployments, service management, cache purging, and live
+step-by-step pipeline progress tracking.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+# ---------------------------------------------------------------------------
+# Configuration (all overridable via env vars for easy reuse across projects)
+# ---------------------------------------------------------------------------
+PROJECT_NAME = os.environ.get("PROJECT_NAME", "Land GIS Moldova")
+REPO_DIR = Path(os.environ.get("REPO_DIR", "/var/home/mcittkmims/land-gis"))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/home/mcittkmims/land-gis-data"))
+PROD_ENV_FILE = Path(os.environ.get("PROD_ENV_FILE", str(DATA_DIR / "prod.env")))
+PIPELINE_SCRIPT = Path(
+    os.environ.get("PIPELINE_SCRIPT", str(DATA_DIR / "run-pipeline.sh"))
+)
+BRANCH = os.environ.get("GIT_BRANCH", "main")
+POLL_INTERVAL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "60"))
+PORT = int(os.environ.get("DEPLOYER_PORT", "9090"))
+BIND_HOSTS = [
+    h.strip()
+    for h in os.environ.get("BIND_HOSTS", "127.0.0.1").split(",")
+    if h.strip()
+]
+
+BACKEND_IMAGE = os.environ.get("BACKEND_IMAGE", "localhost/landgis-backend:latest")
+PIPELINE_IMAGE = os.environ.get("PIPELINE_IMAGE", "localhost/landgis-pipeline:latest")
+BACKEND_SERVICE = os.environ.get("BACKEND_SERVICE", "landgis-backend.service")
+DB_SERVICE = os.environ.get("DB_SERVICE", "landgis-db.service")
+TUNNEL_SERVICE = os.environ.get("TUNNEL_SERVICE", "landgis-cloudflared.service")
+PIPELINE_TIMER = os.environ.get("PIPELINE_TIMER", "landgis-pipeline.timer")
+BACKEND_HEALTH_URL = os.environ.get(
+    "BACKEND_HEALTH_URL", "http://127.0.0.1:8080/api/listings?size=1"
+)
+PIPELINE_CONTAINER_NAME = os.environ.get(
+    "PIPELINE_CONTAINER_NAME", "landgis-pipeline-run"
+)
+
+ALLOWED_SERVICES = {
+    "landgis-db": DB_SERVICE,
+    "landgis-backend": BACKEND_SERVICE,
+    "landgis-cloudflared": TUNNEL_SERVICE,
+    "landgis-pipeline": "landgis-pipeline.service",
+}
+
+STATE_DIR = DATA_DIR / "deployer"
+LOGS_DIR = STATE_DIR / "logs"
+RUNS_FILE = STATE_DIR / "runs.json"
+UI_FILE = Path(__file__).resolve().parent / "ui" / "index.html"
+
+PIPELINE_STEPS = [
+    "collect",
+    "load_listings",
+    "find_parcels",
+    "deduplicate",
+    "purge_cache",
+]
+
+_START_RE = re.compile(r"=== START step:\s*([a-zA-Z0-9_]+)\s*===")
+_END_RE = re.compile(
+    r"=== END step:\s*([a-zA-Z0-9_]+)\s*(?:\(([0-9.]+)s\))?\s*(?:stats=(.*))?==="
+)
+_SKIP_RE = re.compile(r"Skipping step:\s*([a-zA-Z0-9_]+)")
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def run_cmd(
+    cmd: list[str], cwd: Path | None = None, timeout: int = 30
+) -> tuple[int, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except Exception as exc:
+        return 1, str(exc)
+
+
+class DeployerState:
+    def __init__(self) -> None:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock()
+        self.deploy_lock = threading.Lock()
+        self.pipeline_lock = threading.Lock()
+        self.auto_poll_enabled = True
+        self.last_poll_at: str | None = None
+        self.last_poll_error: str | None = None
+        self.active_deploy: dict[str, Any] | None = None
+        self.active_pipeline: dict[str, Any] | None = None
+        self.runs: list[dict[str, Any]] = self._load_runs()
+
+    def _load_runs(self) -> list[dict[str, Any]]:
+        if not RUNS_FILE.is_file():
+            return []
+        try:
+            data = json.loads(RUNS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save_runs(self) -> None:
+        tmp = RUNS_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(self.runs[:100], indent=2, default=str), encoding="utf-8"
+        )
+        tmp.replace(RUNS_FILE)
+
+    def record_run(self, run: dict[str, Any]) -> None:
+        with self.lock:
+            self.runs = [r for r in self.runs if r["id"] != run["id"]]
+            self.runs.insert(0, run)
+            self.runs = self.runs[:100]
+            self._save_runs()
+
+    def git_info(self, fetch: bool = False) -> dict[str, Any]:
+        if fetch:
+            rc, out = run_cmd(
+                ["git", "fetch", "origin", BRANCH], cwd=REPO_DIR, timeout=30
+            )
+            with self.lock:
+                self.last_poll_at = utc_now()
+                self.last_poll_error = None if rc == 0 else out
+
+        _, head_sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_DIR)
+        _, head_full = run_cmd(["git", "rev-parse", "HEAD"], cwd=REPO_DIR)
+        _, head_msg = run_cmd(["git", "log", "-1", "--pretty=%s"], cwd=REPO_DIR)
+        _, head_date = run_cmd(["git", "log", "-1", "--pretty=%ci"], cwd=REPO_DIR)
+        _, remote_sha = run_cmd(
+            ["git", "rev-parse", "--short", f"origin/{BRANCH}"], cwd=REPO_DIR
+        )
+        _, remote_full = run_cmd(
+            ["git", "rev-parse", f"origin/{BRANCH}"], cwd=REPO_DIR
+        )
+        _, behind_str = run_cmd(
+            ["git", "rev-list", "--count", f"HEAD..origin/{BRANCH}"], cwd=REPO_DIR
+        )
+        behind = int(behind_str) if behind_str.isdigit() else 0
+
+        changed_files: list[str] = []
+        if behind > 0:
+            _, diff_out = run_cmd(
+                ["git", "diff", "--name-only", f"HEAD..origin/{BRANCH}"], cwd=REPO_DIR
+            )
+            changed_files = [f for f in diff_out.splitlines() if f.strip()]
+
+        return {
+            "branch": BRANCH,
+            "head_sha": head_sha,
+            "head_full": head_full,
+            "head_message": head_msg,
+            "head_date": head_date,
+            "remote_sha": remote_sha,
+            "remote_full": remote_full,
+            "behind": behind,
+            "changed_files": changed_files,
+        }
+
+    def service_statuses(self) -> list[dict[str, Any]]:
+        units = [
+            ("landgis-db", DB_SERVICE, "PostGIS Database"),
+            ("landgis-backend", BACKEND_SERVICE, "Spring Boot API"),
+            ("landgis-cloudflared", TUNNEL_SERVICE, "Cloudflare Tunnel"),
+            ("landgis-pipeline-timer", PIPELINE_TIMER, "Nightly Scrape Timer"),
+        ]
+        result = []
+        for key, unit, label in units:
+            _, active = run_cmd(
+                ["systemctl", "--user", "is-active", unit], timeout=5
+            )
+            _, props = run_cmd(
+                [
+                    "systemctl",
+                    "--user",
+                    "show",
+                    unit,
+                    "--property=ActiveEnterTimestamp,SubState,LoadState,NextElapseUSecRealtime",
+                ],
+                timeout=5,
+            )
+            meta: dict[str, str] = {}
+            for line in props.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    meta[k] = v
+            result.append(
+                {
+                    "key": key,
+                    "unit": unit,
+                    "label": label,
+                    "active": active.strip(),
+                    "sub_state": meta.get("SubState", ""),
+                    "load_state": meta.get("LoadState", ""),
+                    "since": meta.get("ActiveEnterTimestamp", ""),
+                    "next_run": meta.get("NextElapseUSecRealtime", ""),
+                }
+            )
+        return result
+
+    def _stream_cmd(
+        self,
+        cmd: list[str],
+        log_file: Path,
+        cwd: Path | None = None,
+        on_line: Any = None,
+    ) -> int:
+        with log_file.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n$ {' '.join(cmd)}\n")
+            fh.flush()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                fh.write(line)
+                fh.flush()
+                if on_line:
+                    on_line(line)
+            return proc.wait()
+
+    def trigger_deploy(self, target: str = "auto", trigger: str = "manual") -> dict[str, Any]:
+        if not self.deploy_lock.acquire(blocking=False):
+            return {"error": "A deployment is already running"}
+
+        run_id = f"deploy-{int(time.time())}"
+        log_file = LOGS_DIR / f"{run_id}.log"
+        run_obj: dict[str, Any] = {
+            "id": run_id,
+            "kind": "deploy",
+            "target": target,
+            "trigger": trigger,
+            "status": "running",
+            "started_at": utc_now(),
+            "finished_at": None,
+            "duration_sec": 0,
+            "from_sha": "",
+            "to_sha": "",
+            "components": [],
+            "summary": "Starting...",
+        }
+        with self.lock:
+            self.active_deploy = run_obj
+        self.record_run(run_obj)
+
+        t = threading.Thread(
+            target=self._run_deploy_worker,
+            args=(run_obj, log_file, target),
+            daemon=True,
+        )
+        t.start()
+        return {"started": True, "run": run_obj}
+
+    def _run_deploy_worker(
+        self, run_obj: dict[str, Any], log_file: Path, target: str
+    ) -> None:
+        t0 = time.monotonic()
+        try:
+            with log_file.open("w", encoding="utf-8") as fh:
+                fh.write(
+                    f"[{utc_now()}] Deploy {run_obj['id']} (target={target}, trigger={run_obj['trigger']})\n"
+                )
+
+            info_before = self.git_info(fetch=True)
+            run_obj["from_sha"] = info_before["head_sha"]
+            changed = info_before["changed_files"]
+
+            if info_before["behind"] > 0:
+                rc = self._stream_cmd(
+                    ["git", "pull", "--ff-only", "origin", BRANCH],
+                    log_file,
+                    cwd=REPO_DIR,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"git pull failed with exit code {rc}")
+
+            info_after = self.git_info(fetch=False)
+            run_obj["to_sha"] = info_after["head_sha"]
+
+            do_backend = target in ("backend", "all") or (
+                target == "auto" and any(f.startswith("backend/") for f in changed)
+            )
+            do_pipeline = target in ("pipeline", "all") or (
+                target == "auto" and any(f.startswith("pipeline/") for f in changed)
+            )
+
+            components: list[str] = []
+            if do_backend:
+                components.append("backend")
+            if do_pipeline:
+                components.append("pipeline")
+            run_obj["components"] = components
+
+            if not components:
+                run_obj["summary"] = (
+                    f"Pulled {run_obj['from_sha']}..{run_obj['to_sha']}; no backend/pipeline changes"
+                    if run_obj["from_sha"] != run_obj["to_sha"]
+                    else "Already up to date"
+                )
+                run_obj["status"] = "done"
+                return
+
+            if do_backend:
+                run_obj["summary"] = "Building Spring Boot backend image..."
+                self.record_run(run_obj)
+                rc = self._stream_cmd(
+                    ["podman", "build", "-t", BACKEND_IMAGE, "./backend"],
+                    log_file,
+                    cwd=REPO_DIR,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Backend image build failed (rc={rc})")
+
+                run_obj["summary"] = "Restarting backend service..."
+                self.record_run(run_obj)
+                rc = self._stream_cmd(
+                    ["systemctl", "--user", "restart", BACKEND_SERVICE], log_file
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Backend restart failed (rc={rc})")
+
+                if not self._wait_backend_health(log_file):
+                    raise RuntimeError("Backend failed healthcheck after restart")
+
+            if do_pipeline:
+                run_obj["summary"] = "Building pipeline image..."
+                self.record_run(run_obj)
+                rc = self._stream_cmd(
+                    [
+                        "podman",
+                        "build",
+                        "-t",
+                        PIPELINE_IMAGE,
+                        "-f",
+                        "./pipeline/Dockerfile",
+                        ".",
+                    ],
+                    log_file,
+                    cwd=REPO_DIR,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"Pipeline image build failed (rc={rc})")
+
+            run_obj["status"] = "done"
+            run_obj["summary"] = (
+                f"Deployed {', '.join(components)} at {run_obj['to_sha']}"
+            )
+        except Exception as exc:
+            run_obj["status"] = "failed"
+            run_obj["summary"] = str(exc)
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[ERROR] {exc}\n")
+        finally:
+            run_obj["finished_at"] = utc_now()
+            run_obj["duration_sec"] = round(time.monotonic() - t0, 1)
+            with self.lock:
+                self.active_deploy = None
+            self.record_run(run_obj)
+            self.deploy_lock.release()
+
+    def _wait_backend_health(self, log_file: Path, timeout_sec: int = 60) -> bool:
+        env = load_env_file(PROD_ENV_FILE)
+        token = env.get("APP_SECURITY_PROXY_TOKEN", "")
+        origin = env.get("APP_CORS_ALLOWED_ORIGINS", "https://land.chillguys.studio").split(",")[0].strip()
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            try:
+                req = urllib.request.Request(
+                    BACKEND_HEALTH_URL,
+                    headers={
+                        "X-Proxy-Token": token,
+                        "X-Requested-With": "land-gis-web",
+                        "Origin": origin,
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    if resp.status == 200:
+                        with log_file.open("a", encoding="utf-8") as fh:
+                            fh.write(f"\n[HEALTH] Backend healthy (HTTP 200)\n")
+                        return True
+            except Exception:
+                pass
+            time.sleep(2)
+        return False
+
+    def trigger_pipeline(self, opts: dict[str, Any]) -> dict[str, Any]:
+        if not self.pipeline_lock.acquire(blocking=False):
+            return {"error": "A pipeline run is already in progress"}
+
+        args: list[str] = []
+        if opts.get("skip_collect"):
+            args.append("--skip-collect")
+        if opts.get("skip_finder"):
+            args.append("--skip-finder")
+        if opts.get("skip_dedup"):
+            args.append("--skip-dedup")
+        if opts.get("text_only", True):
+            args.append("--text-only")
+        finder_limit = opts.get("finder_limit")
+        if finder_limit is not None and str(finder_limit).isdigit():
+            args.extend(["--finder-limit", str(int(finder_limit))])
+
+        run_id = f"pipeline-{int(time.time())}"
+        log_file = LOGS_DIR / f"{run_id}.log"
+        steps = {
+            s: {"status": "pending", "duration_sec": None, "stats": ""}
+            for s in PIPELINE_STEPS
+        }
+        run_obj: dict[str, Any] = {
+            "id": run_id,
+            "kind": "pipeline",
+            "trigger": "manual",
+            "args": args,
+            "status": "running",
+            "started_at": utc_now(),
+            "finished_at": None,
+            "duration_sec": 0,
+            "steps": steps,
+            "summary": "Starting pipeline...",
+        }
+        with self.lock:
+            self.active_pipeline = run_obj
+        self.record_run(run_obj)
+
+        t = threading.Thread(
+            target=self._run_pipeline_worker, args=(run_obj, log_file, args), daemon=True
+        )
+        t.start()
+        return {"started": True, "run": run_obj}
+
+    def _run_pipeline_worker(
+        self, run_obj: dict[str, Any], log_file: Path, args: list[str]
+    ) -> None:
+        t0 = time.monotonic()
+
+        def on_line(line: str) -> None:
+            m_start = _START_RE.search(line)
+            if m_start:
+                step = m_start.group(1)
+                if step in run_obj["steps"]:
+                    run_obj["steps"][step]["status"] = "running"
+                    run_obj["summary"] = f"Running {step}..."
+                return
+            m_end = _END_RE.search(line)
+            if m_end:
+                step = m_end.group(1)
+                if step in run_obj["steps"]:
+                    run_obj["steps"][step]["status"] = "done"
+                    if m_end.group(2):
+                        run_obj["steps"][step]["duration_sec"] = float(m_end.group(2))
+                    if m_end.group(3):
+                        run_obj["steps"][step]["stats"] = m_end.group(3).strip()
+                return
+            m_skip = _SKIP_RE.search(line)
+            if m_skip:
+                step = m_skip.group(1)
+                if step in run_obj["steps"]:
+                    run_obj["steps"][step]["status"] = "skipped"
+
+        try:
+            with log_file.open("w", encoding="utf-8") as fh:
+                fh.write(f"[{utc_now()}] Pipeline run {run_obj['id']} args={args}\n")
+
+            rc = self._stream_cmd(
+                [str(PIPELINE_SCRIPT), *args], log_file, on_line=on_line
+            )
+            if rc != 0:
+                for st in run_obj["steps"].values():
+                    if st["status"] == "running":
+                        st["status"] = "failed"
+                raise RuntimeError(f"Pipeline exited with code {rc}")
+
+            run_obj["status"] = "done"
+            run_obj["summary"] = "Pipeline completed successfully"
+        except Exception as exc:
+            run_obj["status"] = "failed"
+            run_obj["summary"] = str(exc)
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"\n[ERROR] {exc}\n")
+        finally:
+            run_obj["finished_at"] = utc_now()
+            run_obj["duration_sec"] = round(time.monotonic() - t0, 1)
+            with self.lock:
+                self.active_pipeline = None
+            self.record_run(run_obj)
+            self.pipeline_lock.release()
+
+    def stop_pipeline(self) -> dict[str, Any]:
+        rc, out = run_cmd(
+            ["podman", "stop", "-t", "10", PIPELINE_CONTAINER_NAME], timeout=20
+        )
+        return {"ok": rc == 0, "output": out}
+
+    def purge_cache(self) -> dict[str, Any]:
+        env = load_env_file(PROD_ENV_FILE)
+        url = env.get("CACHE_PURGE_URL", "")
+        token = env.get("CACHE_PURGE_TOKEN", "")
+        if not url or not token:
+            return {"ok": False, "error": "CACHE_PURGE_URL or CACHE_PURGE_TOKEN not configured"}
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"reason": "manual_ui"}).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Purge-Token": token,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                return {"ok": 200 <= resp.status < 300, "status": resp.status, "body": body}
+        except urllib.error.HTTPError as exc:
+            return {
+                "ok": False,
+                "status": exc.code,
+                "body": exc.read().decode("utf-8", errors="replace"),
+            }
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def poll_loop(self) -> None:
+        while True:
+            time.sleep(POLL_INTERVAL_SEC)
+            if not self.auto_poll_enabled:
+                continue
+            try:
+                info = self.git_info(fetch=True)
+                if info["behind"] > 0 and self.active_deploy is None:
+                    self.trigger_deploy(target="auto", trigger="git-poll")
+            except Exception as exc:
+                with self.lock:
+                    self.last_poll_error = str(exc)
+
+
+STATE = DeployerState()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        body = json.dumps(data, default=str).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(min(length, 65536))
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/" or path == "/index.html":
+            html = UI_FILE.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if path == "/api/status":
+            fetch = qs.get("fetch", ["0"])[0] == "1"
+            self._send_json(
+                {
+                    "project": PROJECT_NAME,
+                    "host": socket.gethostname(),
+                    "auto_poll_enabled": STATE.auto_poll_enabled,
+                    "poll_interval_sec": POLL_INTERVAL_SEC,
+                    "last_poll_at": STATE.last_poll_at,
+                    "last_poll_error": STATE.last_poll_error,
+                    "git": STATE.git_info(fetch=fetch),
+                    "services": STATE.service_statuses(),
+                    "active_deploy": STATE.active_deploy,
+                    "active_pipeline": STATE.active_pipeline,
+                    "runs": STATE.runs[:30],
+                }
+            )
+            return
+
+        if path.startswith("/api/runs/") and path.endswith("/log"):
+            run_id = path[len("/api/runs/") : -len("/log")]
+            if not re.match(r"^[a-zA-Z0-9_-]+$", run_id):
+                self._send_json({"error": "invalid run id"}, 400)
+                return
+            log_path = LOGS_DIR / f"{run_id}.log"
+            if not log_path.is_file():
+                self._send_json({"id": run_id, "log": "(no log yet)"})
+                return
+            tail = int(qs.get("tail", ["300"])[0])
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            self._send_json({"id": run_id, "log": "\n".join(lines[-tail:])})
+            return
+
+        if path.startswith("/api/journal/"):
+            key = path[len("/api/journal/") :]
+            unit = ALLOWED_SERVICES.get(key)
+            if not unit:
+                self._send_json({"error": "unknown service"}, 404)
+                return
+            lines_n = min(int(qs.get("lines", ["120"])[0]), 500)
+            _, out = run_cmd(
+                ["journalctl", "--user", "-u", unit, "-n", str(lines_n), "--no-pager"],
+                timeout=10,
+            )
+            self._send_json({"service": key, "unit": unit, "log": out})
+            return
+
+        self._send_json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+        body = self._read_json()
+
+        if path == "/api/deploy":
+            target = str(body.get("target", "auto"))
+            if target not in ("auto", "backend", "pipeline", "all"):
+                self._send_json({"error": "invalid target"}, 400)
+                return
+            res = STATE.trigger_deploy(target=target, trigger="manual")
+            self._send_json(res, 200 if "error" not in res else 409)
+            return
+
+        if path == "/api/pipeline/start":
+            res = STATE.trigger_pipeline(body)
+            self._send_json(res, 200 if "error" not in res else 409)
+            return
+
+        if path == "/api/pipeline/stop":
+            self._send_json(STATE.stop_pipeline())
+            return
+
+        if path == "/api/cache/purge":
+            self._send_json(STATE.purge_cache())
+            return
+
+        if path == "/api/autopoll":
+            STATE.auto_poll_enabled = bool(body.get("enabled", True))
+            self._send_json({"auto_poll_enabled": STATE.auto_poll_enabled})
+            return
+
+        if path.startswith("/api/service/") and path.endswith("/restart"):
+            key = path[len("/api/service/") : -len("/restart")]
+            unit = ALLOWED_SERVICES.get(key)
+            if not unit:
+                self._send_json({"error": "unknown service"}, 404)
+                return
+            rc, out = run_cmd(["systemctl", "--user", "restart", unit], timeout=30)
+            self._send_json({"ok": rc == 0, "unit": unit, "output": out})
+            return
+
+        self._send_json({"error": "not found"}, 404)
+
+
+def main() -> None:
+    poller = threading.Thread(target=STATE.poll_loop, daemon=True)
+    poller.start()
+
+    servers: list[ThreadingHTTPServer] = []
+    threads: list[threading.Thread] = []
+    for host in BIND_HOSTS:
+        srv = ThreadingHTTPServer((host, PORT), Handler)
+        servers.append(srv)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        threads.append(t)
+        print(f"Deployer listening on http://{host}:{PORT}", flush=True)
+
+    stop_event = threading.Event()
+
+    def handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    while not stop_event.is_set():
+        stop_event.wait(1)
+
+    for srv in servers:
+        srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()
