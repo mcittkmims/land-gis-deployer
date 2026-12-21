@@ -49,6 +49,9 @@ BIND_HOSTS = [
 
 BACKEND_IMAGE = os.environ.get("BACKEND_IMAGE", "localhost/landgis-backend:latest")
 PIPELINE_IMAGE = os.environ.get("PIPELINE_IMAGE", "localhost/landgis-pipeline:latest")
+PIPELINE_DOCKERFILE = os.environ.get(
+    "PIPELINE_DOCKERFILE", "./pipeline/Dockerfile.cuda"
+)
 BACKEND_SERVICE = os.environ.get("BACKEND_SERVICE", "landgis-backend.service")
 DB_SERVICE = os.environ.get("DB_SERVICE", "landgis-db.service")
 TUNNEL_SERVICE = os.environ.get("TUNNEL_SERVICE", "landgis-cloudflared.service")
@@ -385,7 +388,7 @@ class DeployerState:
                         "-t",
                         PIPELINE_IMAGE,
                         "-f",
-                        "./pipeline/Dockerfile",
+                        PIPELINE_DOCKERFILE,
                         ".",
                     ],
                     log_file,
@@ -443,11 +446,13 @@ class DeployerState:
         args: list[str] = []
         if opts.get("skip_collect"):
             args.append("--skip-collect")
+        if opts.get("skip_load"):
+            args.append("--skip-load")
         if opts.get("skip_finder"):
             args.append("--skip-finder")
         if opts.get("skip_dedup"):
             args.append("--skip-dedup")
-        if opts.get("text_only", True):
+        if opts.get("text_only", False):
             args.append("--text-only")
         finder_limit = opts.get("finder_limit")
         if finder_limit is not None and str(finder_limit).isdigit():
@@ -648,9 +653,9 @@ class DeployerState:
         exec_args = (
             "--skip-finder"
             if mode == "scrape"
-            else "--skip-collect --skip-dedup --text-only"
+            else "--skip-collect --skip-load --skip-dedup"
             if mode == "finder"
-            else "--text-only"
+            else ""
         )
 
         SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)

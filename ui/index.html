@@ -237,6 +237,12 @@
     }
     .run-row:hover { background: var(--subtle); }
     .run-row:last-child { border-bottom: 0; }
+    .err-banner {
+      margin-top: 14px; padding: 12px 14px; border-radius: 10px;
+      background: var(--err-soft); border: 1px solid var(--err); color: var(--err);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+      font-size: 13px;
+    }
     .toast {
       position: fixed; bottom: 20px; right: 20px;
       background: var(--text); color: var(--bg);
@@ -369,7 +375,12 @@
               <div class="sub" id="runNowSub">Choose what to run</div>
             </div>
           </div>
-          <div style="display:flex;align-items:center;gap:8px;">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label class="switch" title="Use GTX 1660 Ti CUDA + photo OCR (turn off for fast text-only)">
+              <span>GPU visual</span>
+              <input type="checkbox" id="gpuVisualToggle" checked />
+              <span class="track"></span>
+            </label>
             <input type="number" id="finderLimit" placeholder="Max ads" min="1" style="width:92px;" title="Optional limit for parcel matching" />
             <button class="btn primary" id="startBtn" onclick="startPipeline()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -380,6 +391,11 @@
               Stop
             </button>
           </div>
+        </div>
+
+        <div id="pipeErrorBanner" class="err-banner" style="display:none;">
+          <span id="pipeErrorText">Last run failed</span>
+          <button class="btn danger" id="pipeErrorBtn" onclick="openLastPipeLog()">View error log</button>
         </div>
 
         <div class="mode-grid">
@@ -587,6 +603,15 @@
         ? activePipe.summary
         : lastPipe ? `Last run: ${lastPipe.status} (${lastPipe.duration_sec}s)` : 'Choose what to run';
 
+      const errBanner = document.getElementById('pipeErrorBanner');
+      if (!activePipe && lastPipe && lastPipe.status === 'failed') {
+        errBanner.style.display = '';
+        document.getElementById('pipeErrorText').textContent = `Last run failed: ${lastPipe.summary}`;
+        errBanner.dataset.runId = lastPipe.id;
+      } else {
+        errBanner.style.display = 'none';
+      }
+
       const wrap = document.getElementById('progressWrap');
       if (lastPipe && lastPipe.steps) {
         wrap.style.display = '';
@@ -643,18 +668,27 @@
 
     async function startPipeline() {
       const lim = document.getElementById('finderLimit').value.trim();
+      const gpuVisual = document.getElementById('gpuVisualToggle').checked;
       const res = await api('/api/pipeline/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           skip_collect: runMode === 'finder',
+          skip_load: runMode === 'finder',
           skip_finder: runMode === 'scrape',
           skip_dedup: runMode === 'finder',
-          text_only: true,
+          text_only: !gpuVisual,
           finder_limit: lim ? Number(lim) : null,
         }),
       });
       showToast(res.error || 'Pipeline started');
       refresh();
+    }
+
+    function openLastPipeLog() {
+      const rid = document.getElementById('pipeErrorBanner').dataset.runId;
+      if (!rid) return;
+      showTab('logs', document.querySelectorAll('.tab')[2]);
+      pickRun(rid);
     }
 
     async function stopPipeline() {
