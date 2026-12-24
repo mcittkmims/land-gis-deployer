@@ -47,30 +47,22 @@ BIND_HOSTS = [
     if h.strip()
 ]
 
-BACKEND_IMAGE = os.environ.get("BACKEND_IMAGE", "localhost/landgis-backend:latest")
 PIPELINE_IMAGE = os.environ.get("PIPELINE_IMAGE", "localhost/landgis-pipeline:latest")
 PIPELINE_DOCKERFILE = os.environ.get(
     "PIPELINE_DOCKERFILE", "./pipeline/Dockerfile.cuda"
 )
-BACKEND_SERVICE = os.environ.get("BACKEND_SERVICE", "landgis-backend.service")
 DB_SERVICE = os.environ.get("DB_SERVICE", "landgis-db.service")
-TUNNEL_SERVICE = os.environ.get("TUNNEL_SERVICE", "landgis-cloudflared.service")
 PIPELINE_TIMER = os.environ.get("PIPELINE_TIMER", "landgis-pipeline.timer")
 SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
 TIMER_UNIT_FILE = SYSTEMD_USER_DIR / "landgis-pipeline.timer"
 PIPELINE_UNIT_FILE = SYSTEMD_USER_DIR / "landgis-pipeline.service"
 ALL_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-BACKEND_HEALTH_URL = os.environ.get(
-    "BACKEND_HEALTH_URL", "http://127.0.0.1:8080/api/listings?size=1"
-)
 PIPELINE_CONTAINER_NAME = os.environ.get(
     "PIPELINE_CONTAINER_NAME", "landgis-pipeline-run"
 )
 
 ALLOWED_SERVICES = {
     "landgis-db": DB_SERVICE,
-    "landgis-backend": BACKEND_SERVICE,
-    "landgis-cloudflared": TUNNEL_SERVICE,
     "landgis-pipeline": "landgis-pipeline.service",
 }
 
@@ -216,8 +208,6 @@ class DeployerState:
     def service_statuses(self) -> list[dict[str, Any]]:
         units = [
             ("landgis-db", DB_SERVICE, "PostGIS Database"),
-            ("landgis-backend", BACKEND_SERVICE, "Spring Boot API"),
-            ("landgis-cloudflared", TUNNEL_SERVICE, "Cloudflare Tunnel"),
             ("landgis-pipeline-timer", PIPELINE_TIMER, "Nightly Scrape Timer"),
         ]
         result = []
@@ -338,50 +328,23 @@ class DeployerState:
             info_after = self.git_info(fetch=False)
             run_obj["to_sha"] = info_after["head_sha"]
 
-            do_backend = target in ("backend", "all") or (
-                target == "auto" and any(f.startswith("backend/") for f in changed)
-            )
             do_pipeline = target in ("pipeline", "all") or (
                 target == "auto" and any(f.startswith("pipeline/") for f in changed)
             )
 
             components: list[str] = []
-            if do_backend:
-                components.append("backend")
             if do_pipeline:
                 components.append("pipeline")
             run_obj["components"] = components
 
             if not components:
                 run_obj["summary"] = (
-                    f"Pulled {run_obj['from_sha']}..{run_obj['to_sha']}; no backend/pipeline changes"
+                    f"Pulled {run_obj['from_sha']}..{run_obj['to_sha']}; no pipeline changes"
                     if run_obj["from_sha"] != run_obj["to_sha"]
                     else "Already up to date"
                 )
                 run_obj["status"] = "done"
                 return
-
-            if do_backend:
-                run_obj["summary"] = "Building Spring Boot backend image..."
-                self.record_run(run_obj)
-                rc = self._stream_cmd(
-                    ["podman", "build", "-t", BACKEND_IMAGE, "./backend"],
-                    log_file,
-                    cwd=REPO_DIR,
-                )
-                if rc != 0:
-                    raise RuntimeError(f"Backend image build failed (rc={rc})")
-
-                run_obj["summary"] = "Restarting backend service..."
-                self.record_run(run_obj)
-                rc = self._stream_cmd(
-                    ["systemctl", "--user", "restart", BACKEND_SERVICE], log_file
-                )
-                if rc != 0:
-                    raise RuntimeError(f"Backend restart failed (rc={rc})")
-
-                if not self._wait_backend_health(log_file):
-                    raise RuntimeError("Backend failed healthcheck after restart")
 
             if do_pipeline:
                 run_obj["summary"] = "Building pipeline image..."
@@ -419,30 +382,42 @@ class DeployerState:
             self.record_run(run_obj)
             self.deploy_lock.release()
 
-    def _wait_backend_health(self, log_file: Path, timeout_sec: int = 60) -> bool:
+    def sync_d1(self) -> dict[str, Any]:
         env = load_env_file(PROD_ENV_FILE)
-        token = env.get("APP_SECURITY_PROXY_TOKEN", "")
-        origin = env.get("APP_CORS_ALLOWED_ORIGINS", "https://land.chillguys.studio").split(",")[0].strip()
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            try:
-                req = urllib.request.Request(
-                    BACKEND_HEALTH_URL,
-                    headers={
-                        "X-Proxy-Token": token,
-                        "X-Requested-With": "land-gis-web",
-                        "Origin": origin,
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=3) as resp:
-                    if resp.status == 200:
-                        with log_file.open("a", encoding="utf-8") as fh:
-                            fh.write(f"\n[HEALTH] Backend healthy (HTTP 200)\n")
-                        return True
-            except Exception:
-                pass
-            time.sleep(2)
-        return False
+        db_pass = env.get("POSTGRES_PASSWORD", "")
+        purge_url = env.get("CACHE_PURGE_URL", "")
+        purge_token = env.get("CACHE_PURGE_TOKEN", "")
+        if not db_pass or not purge_url or not purge_token:
+            return {"ok": False, "error": "Missing DB or Cloudflare sync credentials in prod.env"}
+        cmd = [
+            "podman",
+            "run",
+            "--rm",
+            "--security-opt=label=disable",
+            "--entrypoint",
+            "",
+            "--network",
+            "landgis",
+            "-e",
+            f"DATABASE_URL=postgresql://landgis:{db_pass}@landgis-db:5432/landgis",
+            "-e",
+            f"CACHE_PURGE_URL={purge_url}",
+            "-e",
+            f"CACHE_PURGE_TOKEN={purge_token}",
+            PIPELINE_IMAGE,
+            "python3",
+            "-m",
+            "pipeline.sync_d1",
+        ]
+        rc, out = run_cmd(cmd, timeout=180)
+        if rc != 0:
+            return {"ok": False, "error": out[-400:] if out else f"Sync exited {rc}"}
+        last_line = out.strip().splitlines()[-1] if out.strip() else "{}"
+        try:
+            data = json.loads(last_line)
+            return {"ok": True, **data}
+        except Exception:
+            return {"ok": True, "output": last_line}
 
     @staticmethod
     def _infer_lane(args: list[str] | None = None, cname: str = "") -> str:
@@ -1153,11 +1128,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/deploy":
             target = str(body.get("target", "auto"))
-            if target not in ("auto", "backend", "pipeline", "all"):
+            if target not in ("auto", "pipeline", "all"):
                 self._send_json({"error": "invalid target"}, 400)
                 return
             res = STATE.trigger_deploy(target=target, trigger="manual")
             self._send_json(res, 200 if "error" not in res else 409)
+            return
+
+        if path == "/api/sync-d1":
+            res = STATE.sync_d1()
+            self._send_json(res, 200 if res.get("ok") else 500)
             return
 
         if path == "/api/pipeline/start":

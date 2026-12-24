@@ -400,9 +400,9 @@
         </div>
 
         <div class="action-grid">
-          <button class="action-tile" onclick="deploy('backend')">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9z"/></svg>
-            Rebuild API
+          <button class="action-tile" id="syncD1Btn" onclick="syncD1()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            Sync to Cloudflare D1
           </button>
           <button class="action-tile" onclick="deploy('pipeline')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/></svg>
@@ -557,7 +557,7 @@
     <div id="tab-logs" class="panel">
       <div class="card">
         <div class="card-head">
-          <div class="h2" id="logTitle">Logs — Backend API</div>
+          <div class="h2" id="logTitle">Logs — Pipeline</div>
           <div style="display:flex;align-items:center;gap:8px;">
             <label class="switch" title="Show only warnings and errors">
               <span>Issues only</span>
@@ -568,10 +568,8 @@
           </div>
         </div>
         <div class="pills" id="logPills">
-          <button class="pill active" onclick="pickJournal('landgis-backend', this)">Backend API</button>
+          <button class="pill active" onclick="pickJournal('landgis-pipeline', this)">Pipeline</button>
           <button class="pill" onclick="pickJournal('landgis-db', this)">Database</button>
-          <button class="pill" onclick="pickJournal('landgis-cloudflared', this)">Tunnel</button>
-          <button class="pill" onclick="pickJournal('landgis-pipeline', this)">Pipeline</button>
         </div>
         <pre id="logOutput">Loading…</pre>
       </div>
@@ -599,9 +597,7 @@
       purge_cache: 'Cache',
     };
     const SVC_META = {
-      'landgis-db': { name: 'Database', canRestart: true, logKey: 'landgis-db' },
-      'landgis-backend': { name: 'Backend API', canRestart: true, logKey: 'landgis-backend' },
-      'landgis-cloudflared': { name: 'Cloudflare Tunnel', canRestart: true, logKey: 'landgis-cloudflared' },
+      'landgis-db': { name: 'PostGIS Database', canRestart: true, logKey: 'landgis-db' },
       'landgis-pipeline-timer': { name: 'Schedule Timer', canRestart: false, logKey: 'landgis-pipeline' },
     };
 
@@ -631,7 +627,7 @@
     let runMode = 'scrape';
     let schedDays = new Set(ALL_DAYS.map(d => d.key));
     let schedInit = false;
-    let logTarget = { type: 'journal', id: 'landgis-backend', label: 'Backend API' };
+    let logTarget = { type: 'journal', id: 'landgis-pipeline', label: 'Pipeline' };
     let lastRawLog = '';
     let toastTimer = null;
 
@@ -992,6 +988,18 @@
         body: JSON.stringify({ enabled }),
       });
       showToast(enabled ? 'Auto-deploy ON' : 'Auto-deploy OFF');
+    }
+
+    async function syncD1() {
+      const btn = document.getElementById('syncD1Btn');
+      if (btn) btn.disabled = true;
+      showToast('Syncing PostGIS → Cloudflare D1…');
+      try {
+        const res = await api('/api/sync-d1', { method: 'POST' });
+        showToast(res.ok ? `Synced ${fmtNum(res.listings_synced)} listings to D1 (${res.elapsed_sec}s)` : `Sync failed: ${res.error}`);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     }
 
     async function purgeCache() {
