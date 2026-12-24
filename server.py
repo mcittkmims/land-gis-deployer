@@ -971,8 +971,8 @@ SELECT json_build_object(
       'inactive', COUNT(*) FILTER (WHERE NOT active),
       'total', COUNT(*),
       'matched_active', COUNT(*) FILTER (WHERE active AND EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
-      'pending_matcher', COUNT(*) FILTER (WHERE active AND finder_checked_at IS NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
-      'checked_unmatched', COUNT(*) FILTER (WHERE active AND finder_checked_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
+      'pending_matcher', COUNT(*) FILTER (WHERE active AND (finder_version IS NULL OR finder_version <> 'v9') AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
+      'checked_unmatched', COUNT(*) FILTER (WHERE active AND finder_version = 'v9' AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
       'added_24h', COUNT(*) FILTER (WHERE active AND first_seen_at >= now() - interval '24 hours'),
       'parcels', (SELECT COUNT(*) FROM parcel),
       'dup_groups', (SELECT COUNT(*) FROM duplicate_group),
@@ -987,7 +987,7 @@ SELECT json_build_object(
         COUNT(*) FILTER (WHERE active) AS active,
         COUNT(*) FILTER (WHERE NOT active) AS inactive,
         COUNT(*) FILTER (WHERE active AND EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)) AS matched,
-        COUNT(*) FILTER (WHERE active AND finder_checked_at IS NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)) AS pending_matcher,
+        COUNT(*) FILTER (WHERE active AND (finder_version IS NULL OR finder_version <> 'v9') AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)) AS pending_matcher,
         COUNT(*) FILTER (WHERE active AND first_seen_at >= now() - interval '24 hours') AS added_24h
       FROM listing
       GROUP BY portal
