@@ -138,12 +138,13 @@ class DeployerState:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock()
         self.deploy_lock = threading.Lock()
-        self.pipeline_lock = threading.Lock()
         self.auto_poll_enabled = True
         self.last_poll_at: str | None = None
         self.last_poll_error: str | None = None
         self.active_deploy: dict[str, Any] | None = None
-        self.active_pipeline: dict[str, Any] | None = None
+        self.active_pipelines: dict[str, dict[str, Any]] = {}
+        self._stats_cache: dict[str, Any] | None = None
+        self._stats_cache_at: float = 0.0
         self.runs: list[dict[str, Any]] = self._load_runs()
 
     def _load_runs(self) -> list[dict[str, Any]]:
@@ -443,10 +444,24 @@ class DeployerState:
             time.sleep(2)
         return False
 
-    def trigger_pipeline(self, opts: dict[str, Any]) -> dict[str, Any]:
-        if not self.pipeline_lock.acquire(blocking=False):
-            return {"error": "A pipeline run is already in progress"}
+    @staticmethod
+    def _infer_lane(args: list[str] | None = None, cname: str = "") -> str:
+        args = args or []
+        if "finder" in cname or ("--skip-collect" in args and "--skip-finder" not in args):
+            return "finder"
+        if "scrape" in cname or "--skip-finder" in args:
+            return "scrape"
+        return "full"
 
+    @staticmethod
+    def _lane_container(lane: str) -> str:
+        if lane == "finder":
+            return "landgis-pipeline-finder"
+        if lane == "scrape":
+            return "landgis-pipeline-scrape"
+        return "landgis-pipeline-full"
+
+    def trigger_pipeline(self, opts: dict[str, Any]) -> dict[str, Any]:
         args: list[str] = []
         if opts.get("skip_collect"):
             args.append("--skip-collect")
@@ -462,48 +477,66 @@ class DeployerState:
         if finder_limit is not None and str(finder_limit).isdigit():
             args.extend(["--finder-limit", str(int(finder_limit))])
 
-        run_id = f"pipeline-{int(time.time())}"
-        log_file = LOGS_DIR / f"{run_id}.log"
-        steps = {
-            s: {"status": "pending", "duration_sec": None, "stats": ""}
-            for s in PIPELINE_STEPS
-        }
-        run_obj: dict[str, Any] = {
-            "id": run_id,
-            "kind": "pipeline",
-            "trigger": "manual",
-            "args": args,
-            "status": "running",
-            "started_at": utc_now(),
-            "finished_at": None,
-            "duration_sec": 0,
-            "steps": steps,
-            "progress": {
-                "done": 0,
-                "total": 0,
-                "percent": 0.0,
-                "matched": 0,
-                "parcels_written": 0,
-                "errors": 0,
-                "sec_per_item": None,
-                "eta_sec": None,
-                "current_id": None,
-                "recent": [],
-            },
-            "summary": "Starting pipeline...",
-        }
+        lane = self._infer_lane(args)
+        active = self.get_active_pipelines()
+        busy_lanes = {p.get("lane", "full") for p in active}
+
         with self.lock:
-            self.active_pipeline = run_obj
+            busy_lanes |= set(self.active_pipelines.keys())
+            if lane == "full" and busy_lanes:
+                return {"error": "Cannot start Full update while another pipeline is running"}
+            if "full" in busy_lanes:
+                return {"error": "A Full update is currently running"}
+            if lane in busy_lanes:
+                label = "Match parcels" if lane == "finder" else "Scrape & Dedup"
+                return {"error": f"{label} is already running"}
+
+            run_id = f"pipeline-{lane}-{int(time.time())}"
+            log_file = LOGS_DIR / f"{run_id}.log"
+            steps = {
+                s: {"status": "pending", "duration_sec": None, "stats": ""}
+                for s in PIPELINE_STEPS
+            }
+            run_obj: dict[str, Any] = {
+                "id": run_id,
+                "lane": lane,
+                "container": self._lane_container(lane),
+                "kind": "pipeline",
+                "trigger": "manual",
+                "args": args,
+                "status": "running",
+                "started_at": utc_now(),
+                "finished_at": None,
+                "duration_sec": 0,
+                "steps": steps,
+                "progress": {
+                    "done": 0,
+                    "total": 0,
+                    "percent": 0.0,
+                    "matched": 0,
+                    "parcels_written": 0,
+                    "errors": 0,
+                    "sec_per_item": None,
+                    "eta_sec": None,
+                    "current_id": None,
+                    "recent": [],
+                },
+                "summary": "Starting pipeline...",
+            }
+            self.active_pipelines[lane] = run_obj
+
         self.record_run(run_obj)
 
         t = threading.Thread(
-            target=self._run_pipeline_worker, args=(run_obj, log_file, args), daemon=True
+            target=self._run_pipeline_worker,
+            args=(run_obj, log_file, args, lane),
+            daemon=True,
         )
         t.start()
         return {"started": True, "run": run_obj}
 
     def _run_pipeline_worker(
-        self, run_obj: dict[str, Any], log_file: Path, args: list[str]
+        self, run_obj: dict[str, Any], log_file: Path, args: list[str], lane: str
     ) -> None:
         t0 = time.monotonic()
         batch_offset = 0
@@ -611,19 +644,31 @@ class DeployerState:
             run_obj["finished_at"] = utc_now()
             run_obj["duration_sec"] = round(time.monotonic() - t0, 1)
             with self.lock:
-                self.active_pipeline = None
+                if self.active_pipelines.get(lane, {}).get("id") == run_obj["id"]:
+                    self.active_pipelines.pop(lane, None)
+            self._stats_cache_at = 0.0
             self.record_run(run_obj)
-            self.pipeline_lock.release()
 
-    def stop_pipeline(self) -> dict[str, Any]:
+    def stop_pipeline(self, target: str | None = None) -> dict[str, Any]:
+        if target in ("full", "scrape", "finder"):
+            candidates = [self._lane_container(target)]
+        elif target and re.match(r"^landgis-pipeline-[a-zA-Z0-9_-]+$", target):
+            candidates = [target]
+        else:
+            candidates = [
+                "landgis-pipeline-full",
+                "landgis-pipeline-scrape",
+                "landgis-pipeline-finder",
+                PIPELINE_CONTAINER_NAME,
+            ]
         outputs = []
         ok = False
-        for cname in ("landgis-pipeline-full", "landgis-pipeline-scrape", "landgis-pipeline-finder", PIPELINE_CONTAINER_NAME):
-            rc, out = run_cmd(["podman", "stop", "-t", "10", cname], timeout=20)
+        for cname in candidates:
+            rc, _ = run_cmd(["podman", "stop", "-t", "10", cname], timeout=20)
             if rc == 0:
                 ok = True
                 outputs.append(f"Stopped {cname}")
-        return {"ok": ok, "output": "\n".join(outputs) or "No active pipeline container"}
+        return {"ok": ok, "output": "\n".join(outputs) or "No matching active pipeline container"}
 
     def purge_cache(self) -> dict[str, Any]:
         env = load_env_file(PROD_ENV_FILE)
@@ -766,28 +811,9 @@ WantedBy=timers.target
 
         return {"ok": True, "schedule": self.get_schedule()}
 
-    def detect_external_pipeline(self) -> dict[str, Any] | None:
-        """If a pipeline container is running (e.g. survived a deployer restart or timer),
-        synthesize a live active_pipeline object directly from `podman logs`."""
-        rc, out = run_cmd(
-            [
-                "podman",
-                "ps",
-                "--filter",
-                "name=landgis-pipeline-",
-                "--format",
-                "{{.Names}}|{{.RunningFor}}",
-            ],
-            timeout=5,
-        )
-        if rc != 0 or not out.strip():
-            return None
-        first = out.strip().splitlines()[0]
-        cname = first.split("|", 1)[0].strip()
-        if not cname:
-            return None
-
+    def _parse_external_container(self, cname: str) -> dict[str, Any]:
         _, logs = run_cmd(["podman", "logs", "--tail", "300", cname], timeout=8)
+        lane = self._infer_lane(cname=cname)
         steps = {
             s: {"status": "pending", "duration_sec": None, "stats": ""}
             for s in PIPELINE_STEPS
@@ -813,7 +839,7 @@ WantedBy=timers.target
         for line in logs.splitlines():
             clean = line.strip()
             if clean:
-                prog["recent"] = (prog["recent"] + [clean])[-5:]
+                prog["recent"] = (prog["recent"] + [clean])[-6:]
             m_b = _BATCH_RE.search(line)
             if m_b:
                 if batch_offset > 0 or last_bm or last_bp or last_be:
@@ -853,12 +879,15 @@ WantedBy=timers.target
             m_s = _START_RE.search(line)
             if m_s and m_s.group(1) in steps:
                 steps[m_s.group(1)]["status"] = "running"
+                summary = f"Running {m_s.group(1)}..."
                 continue
             m_e = _END_RE.search(line)
             if m_e and m_e.group(1) in steps:
                 steps[m_e.group(1)]["status"] = "done"
                 if m_e.group(2):
                     steps[m_e.group(1)]["duration_sec"] = float(m_e.group(2))
+                if m_e.group(3):
+                    steps[m_e.group(1)]["stats"] = m_e.group(3).strip()
                 continue
             m_k = _SKIP_RE.search(line)
             if m_k and m_k.group(1) in steps:
@@ -866,6 +895,8 @@ WantedBy=timers.target
 
         return {
             "id": cname,
+            "lane": lane,
+            "container": cname,
             "kind": "pipeline",
             "trigger": "active",
             "status": "running",
@@ -874,6 +905,105 @@ WantedBy=timers.target
             "progress": prog,
             "summary": summary,
         }
+
+    def get_active_pipelines(self) -> list[dict[str, Any]]:
+        """Return all currently running pipelines (both UI-launched and external Podman containers)."""
+        with self.lock:
+            tracked = {lane: dict(obj) for lane, obj in self.active_pipelines.items()}
+
+        rc, out = run_cmd(
+            [
+                "podman",
+                "ps",
+                "--filter",
+                "name=landgis-pipeline-",
+                "--format",
+                "{{.Names}}|{{.RunningFor}}",
+            ],
+            timeout=5,
+        )
+        if rc == 0 and out.strip():
+            for row in out.strip().splitlines():
+                cname = row.split("|", 1)[0].strip()
+                if not cname:
+                    continue
+                lane = self._infer_lane(cname=cname)
+                if lane not in tracked:
+                    tracked[lane] = self._parse_external_container(cname)
+
+        order = {"full": 0, "scrape": 1, "finder": 2}
+        return sorted(tracked.values(), key=lambda x: order.get(x.get("lane", "full"), 9))
+
+    def get_ad_stats(self, force: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if not force and self._stats_cache is not None and (now - self._stats_cache_at) < 15.0:
+            return self._stats_cache
+
+        sql = """
+SELECT json_build_object(
+  'totals', (
+    SELECT json_build_object(
+      'active', COUNT(*) FILTER (WHERE active),
+      'inactive', COUNT(*) FILTER (WHERE NOT active),
+      'total', COUNT(*),
+      'matched_active', COUNT(*) FILTER (WHERE active AND EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
+      'pending_matcher', COUNT(*) FILTER (WHERE active AND finder_checked_at IS NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
+      'checked_unmatched', COUNT(*) FILTER (WHERE active AND finder_checked_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)),
+      'added_24h', COUNT(*) FILTER (WHERE active AND first_seen_at >= now() - interval '24 hours'),
+      'parcels', (SELECT COUNT(*) FROM parcel),
+      'dup_groups', (SELECT COUNT(*) FROM duplicate_group),
+      'dup_members', (SELECT COUNT(*) FROM duplicate_group_member m JOIN listing l ON l.id = m.listing_id WHERE l.active)
+    ) FROM listing
+  ),
+  'by_portal', COALESCE((
+    SELECT json_agg(row_to_json(p) ORDER BY p.active DESC)
+    FROM (
+      SELECT
+        portal,
+        COUNT(*) FILTER (WHERE active) AS active,
+        COUNT(*) FILTER (WHERE NOT active) AS inactive,
+        COUNT(*) FILTER (WHERE active AND EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)) AS matched,
+        COUNT(*) FILTER (WHERE active AND finder_checked_at IS NULL AND NOT EXISTS (SELECT 1 FROM listing_parcel lp WHERE lp.listing_id = listing.id)) AS pending_matcher,
+        COUNT(*) FILTER (WHERE active AND first_seen_at >= now() - interval '24 hours') AS added_24h
+      FROM listing
+      GROUP BY portal
+    ) p
+  ), '[]'::json),
+  'by_kind', COALESCE((
+    SELECT json_agg(row_to_json(k) ORDER BY k.count DESC)
+    FROM (
+      SELECT location_kind AS kind, COUNT(*) AS count
+      FROM listing
+      WHERE active
+      GROUP BY location_kind
+    ) k
+  ), '[]'::json),
+  'by_method', COALESCE((
+    SELECT json_agg(row_to_json(m) ORDER BY m.count DESC)
+    FROM (
+      SELECT lp.method, COUNT(DISTINCT lp.listing_id) AS count
+      FROM listing_parcel lp
+      JOIN listing l ON l.id = lp.listing_id
+      WHERE l.active
+      GROUP BY lp.method
+    ) m
+  ), '[]'::json)
+);
+"""
+        rc, out = run_cmd(
+            ["podman", "exec", "landgis-db", "psql", "-U", "landgis", "-d", "landgis", "-At", "-c", sql],
+            timeout=10,
+        )
+        if rc != 0 or not out.strip():
+            return {"error": out or "Could not query database", "updated_at": utc_now()}
+        try:
+            data = json.loads(out.strip())
+            data["updated_at"] = utc_now()
+            self._stats_cache = data
+            self._stats_cache_at = now
+            return data
+        except Exception as exc:
+            return {"error": str(exc), "updated_at": utc_now()}
 
     def poll_loop(self) -> None:
         while True:
@@ -933,6 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/status":
             fetch = qs.get("fetch", ["0"])[0] == "1"
+            active_pipes = STATE.get_active_pipelines()
             self._send_json(
                 {
                     "project": PROJECT_NAME,
@@ -945,10 +1076,16 @@ class Handler(BaseHTTPRequestHandler):
                     "services": STATE.service_statuses(),
                     "schedule": STATE.get_schedule(),
                     "active_deploy": STATE.active_deploy,
-                    "active_pipeline": STATE.active_pipeline or STATE.detect_external_pipeline(),
+                    "active_pipeline": active_pipes[0] if active_pipes else None,
+                    "active_pipelines": active_pipes,
                     "runs": STATE.runs[:30],
                 }
             )
+            return
+
+        if path == "/api/stats":
+            force = qs.get("refresh", ["0"])[0] == "1"
+            self._send_json(STATE.get_ad_stats(force=force))
             return
 
         if path.startswith("/api/runs/") and path.endswith("/log"):
@@ -956,13 +1093,17 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^[a-zA-Z0-9_-]+$", run_id):
                 self._send_json({"error": "invalid run id"}, 400)
                 return
-            log_path = LOGS_DIR / f"{run_id}.log"
-            if not log_path.is_file():
-                self._send_json({"id": run_id, "log": "(no log yet)"})
-                return
             tail = int(qs.get("tail", ["300"])[0])
-            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            self._send_json({"id": run_id, "log": "\n".join(lines[-tail:])})
+            log_path = LOGS_DIR / f"{run_id}.log"
+            if log_path.is_file():
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                self._send_json({"id": run_id, "log": "\n".join(lines[-tail:])})
+                return
+            if run_id.startswith("landgis-pipeline-"):
+                _, out = run_cmd(["podman", "logs", "--tail", str(tail), run_id], timeout=10)
+                self._send_json({"id": run_id, "log": out or "(no log yet)"})
+                return
+            self._send_json({"id": run_id, "log": "(no log yet)"})
             return
 
         if path.startswith("/api/journal/"):
@@ -1001,7 +1142,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/pipeline/stop":
-            self._send_json(STATE.stop_pipeline())
+            target = body.get("lane") or body.get("container") or body.get("id")
+            self._send_json(STATE.stop_pipeline(str(target) if target else None))
             return
 
         if path == "/api/cache/purge":

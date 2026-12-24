@@ -199,6 +199,53 @@
     .mode-card b { font-size: 13px; }
     .mode-card span { font-size: 12px; color: var(--muted); }
 
+    /* Active pipeline stack + Stats */
+    .active-pipes { display: flex; flex-direction: column; gap: 12px; }
+    .lane-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .mode-card { position: relative; }
+    .mode-card .mode-running {
+      position: absolute; top: 10px; right: 10px;
+      font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px;
+      background: var(--ok-soft); color: var(--ok);
+    }
+    .mode-card.busy { opacity: 0.55; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    @media (max-width: 620px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); font-weight: 500; }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .portal-table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+    .portal-table th {
+      text-align: left; font-size: 11px; font-weight: 600; color: var(--muted);
+      padding: 8px 10px; border-bottom: 1px solid var(--border); text-transform: uppercase; letter-spacing: 0.03em;
+    }
+    .portal-table td {
+      padding: 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums;
+    }
+    .portal-table tr:last-child td { border-bottom: 0; }
+    .portal-table .num { text-align: right; }
+    .mini-bar {
+      display: inline-block; width: 64px; height: 6px; border-radius: 999px;
+      background: var(--subtle); border: 1px solid var(--border); overflow: hidden; vertical-align: middle; margin-right: 6px;
+    }
+    .mini-bar > i { display: block; height: 100%; background: var(--ok); border-radius: 999px; }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    .stat-chip {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 8px 12px; border-radius: 10px; background: var(--subtle); border: 1px solid var(--border);
+      font-size: 13px; font-variant-numeric: tabular-nums;
+    }
+    .stat-chip b { font-weight: 600; }
+    .stat-chip span { color: var(--muted); font-size: 12px; }
+
     /* Live progress bar + stats */
     .progress-wrap {
       margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border);
@@ -313,6 +360,11 @@
         <button class="tab" onclick="showTab('pipeline', this)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
           Pipeline
+          <span class="lane-badge" id="pipeCountBadge" style="display:none;padding:1px 6px;font-size:11px;">0</span>
+        </button>
+        <button class="tab" onclick="showTab('stats', this)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+          Stats
         </button>
         <button class="tab" onclick="showTab('logs', this)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -404,6 +456,9 @@
         </div>
       </div>
 
+      <!-- Active Running Pipelines (supports parallel Scrape + Match) -->
+      <div id="activePipesWrap" class="active-pipes" style="display:none;"></div>
+
       <!-- Run Manually -->
       <div class="card">
         <div class="card-head">
@@ -412,8 +467,8 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="18" height="18"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             </div>
             <div>
-              <div class="h2">Run Now</div>
-              <div class="sub" id="runNowSub">Choose what to run</div>
+              <div class="h2">Run Pipeline</div>
+              <div class="sub" id="runNowSub">Scrape and Match can run in parallel</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
@@ -426,10 +481,6 @@
             <button class="btn primary" id="startBtn" onclick="startPipeline()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
               Start
-            </button>
-            <button class="btn danger" id="stopBtn" onclick="stopPipeline()" style="display:none;">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12"/></svg>
-              Stop
             </button>
           </div>
         </div>
@@ -447,8 +498,8 @@
           </button>
           <button type="button" class="mode-card" data-mode="scrape" onclick="setRunMode('scrape')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            <b>Scrape only</b>
-            <span>Refresh ads &amp; prices</span>
+            <b>Scrape &amp; Dedup</b>
+            <span>Refresh ads, prices &amp; dedup</span>
           </button>
           <button type="button" class="mode-card" data-mode="finder" onclick="setRunMode('finder')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/></svg>
@@ -456,31 +507,53 @@
             <span>Find boundaries only</span>
           </button>
         </div>
-
-        <div class="progress-wrap" id="progressWrap" style="display:none;">
-          <div id="pbarSection" style="display:none;">
-            <div class="pbar-head">
-              <strong id="pbarLabel">Starting…</strong>
-              <span class="sub mono" id="pbarPct">0%</span>
-            </div>
-            <div class="pbar-track" style="margin-top:6px;">
-              <div class="pbar-fill" id="pbarFill"></div>
-            </div>
-          </div>
-          <div class="stat-grid" id="statGrid" style="display:none;"></div>
-          <div class="progress-steps" id="progressSteps"></div>
-          <div id="liveTailWrap" style="display:none;">
-            <div class="pbar-head" style="margin-bottom:6px;">
-              <span class="sub">Live output</span>
-              <button class="btn ghost" style="padding:3px 8px;font-size:12px;" onclick="openLogs('landgis-pipeline','Pipeline')">Full logs →</button>
-            </div>
-            <div class="live-tail" id="liveTail"></div>
-          </div>
-        </div>
       </div>
     </div>
 
-    <!-- TAB 3: LOGS -->
+    <!-- TAB 3: STATS -->
+    <div id="tab-stats" class="panel">
+      <div class="kpi-grid" id="statsKpis">
+        <div class="kpi-card"><div class="kpi-label">Active Ads</div><div class="kpi-val">—</div></div>
+        <div class="kpi-card"><div class="kpi-label">Matched Parcels</div><div class="kpi-val">—</div></div>
+        <div class="kpi-card"><div class="kpi-label">Matcher Queue</div><div class="kpi-val">—</div></div>
+        <div class="kpi-card"><div class="kpi-label">Duplicate Groups</div><div class="kpi-val">—</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="h2">Listings by Portal</div>
+            <div class="sub" id="statsUpdated">Loading database stats…</div>
+          </div>
+          <button class="btn ghost" onclick="refreshStats(true)">Refresh</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="portal-table">
+            <thead>
+              <tr>
+                <th>Portal</th>
+                <th class="num">Active</th>
+                <th class="num">New 24h</th>
+                <th class="num">Matched</th>
+                <th class="num">Match Rate</th>
+                <th class="num">Waiting Matcher</th>
+              </tr>
+            </thead>
+            <tbody id="portalStatsBody">
+              <tr><td colspan="6" class="sub">Loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="h2">Location Accuracy &amp; Match Methods</div>
+        <div class="chip-row" id="kindStatsRow"></div>
+        <div class="chip-row" id="methodStatsRow"></div>
+      </div>
+    </div>
+
+    <!-- TAB 4: LOGS -->
     <div id="tab-logs" class="panel">
       <div class="card">
         <div class="card-head">
@@ -532,13 +605,40 @@
       'landgis-pipeline-timer': { name: 'Schedule Timer', canRestart: false, logKey: 'landgis-pipeline' },
     };
 
+    const PORTAL_LABELS = {
+      '999': '999.md',
+      proimobil: 'Proimobil',
+      casamare: 'CasaMare',
+      carpatics: 'Carpatics',
+      accesimobil: 'Acces Imobil',
+      realist: 'Realist',
+      okeyimobil: 'Okey Imobil',
+    };
+    const LANE_LABELS = {
+      full: 'Full update',
+      scrape: 'Scrape & Dedup',
+      finder: 'Match parcels',
+    };
+    const KIND_LABELS = {
+      exact_parcel: 'Exact parcel',
+      portion: 'Portion',
+      approximate: 'Approximate pin',
+      village: 'Locality only',
+    };
+
     let state = null;
-    let runMode = 'full';
+    let statsData = null;
+    let runMode = 'scrape';
     let schedDays = new Set(ALL_DAYS.map(d => d.key));
     let schedInit = false;
     let logTarget = { type: 'journal', id: 'landgis-backend', label: 'Backend API' };
     let lastRawLog = '';
     let toastTimer = null;
+
+    function fmtNum(n) {
+      if (n == null || !isFinite(n)) return '0';
+      return Number(n).toLocaleString('en-US');
+    }
 
     function fmtDur(sec) {
       if (sec == null || !isFinite(sec)) return '—';
@@ -573,11 +673,25 @@
       btn.classList.add('active');
       document.getElementById('tab-' + name).classList.add('active');
       if (name === 'logs') refreshLog();
+      if (name === 'stats') refreshStats(false);
     }
 
     function setRunMode(m) {
       runMode = m;
       document.querySelectorAll('.mode-card').forEach(c => c.classList.toggle('active', c.dataset.mode === m));
+      updateStartButtonState();
+    }
+
+    function updateStartButtonState() {
+      if (!state) return;
+      const activePipes = state.active_pipelines || (state.active_pipeline ? [state.active_pipeline] : []);
+      const busy = new Set(activePipes.map(p => p.lane || 'full'));
+      const blocked =
+        (runMode === 'full' && busy.size > 0) ||
+        busy.has('full') ||
+        busy.has(runMode);
+      const btn = document.getElementById('startBtn');
+      if (btn) btn.disabled = blocked;
     }
 
     function renderDayButtons() {
@@ -610,6 +724,78 @@
       state = await api('/api/status');
       render();
       if (document.getElementById('tab-logs').classList.contains('active')) refreshLog();
+      if (document.getElementById('tab-stats').classList.contains('active')) refreshStats(false);
+    }
+
+    async function refreshStats(force = false) {
+      const data = await api('/api/stats' + (force ? '?refresh=1' : ''));
+      if (data && !data.error) {
+        statsData = data;
+        renderStats();
+      } else if (data && data.error) {
+        document.getElementById('statsUpdated').textContent = `Error: ${data.error}`;
+      }
+    }
+
+    function renderStats() {
+      if (!statsData || !statsData.totals) return;
+      const t = statsData.totals;
+      const matchPct = t.active ? ((t.matched_active / t.active) * 100).toFixed(1) : '0.0';
+      document.getElementById('statsKpis').innerHTML = `
+        <div class="kpi-card">
+          <div class="kpi-label">Active Ads</div>
+          <div class="kpi-val">${fmtNum(t.active)}</div>
+          <div class="kpi-sub">+${fmtNum(t.added_24h)} in 24h · ${fmtNum(t.inactive)} inactive</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Matched Parcels</div>
+          <div class="kpi-val">${fmtNum(t.matched_active)}</div>
+          <div class="kpi-sub">${matchPct}% of active · ${fmtNum(t.parcels)} parcels</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Matcher Queue</div>
+          <div class="kpi-val">${fmtNum(t.pending_matcher)}</div>
+          <div class="kpi-sub">${fmtNum(t.checked_unmatched)} checked, no match</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Duplicate Groups</div>
+          <div class="kpi-val">${fmtNum(t.dup_groups)}</div>
+          <div class="kpi-sub">${fmtNum(t.dup_members)} linked active ads</div>
+        </div>
+      `;
+
+      document.getElementById('statsUpdated').textContent =
+        `Total in DB: ${fmtNum(t.total)} listings · updated just now`;
+
+      const portals = statsData.by_portal || [];
+      document.getElementById('portalStatsBody').innerHTML = portals.map(p => {
+        const pct = p.active ? Math.round((p.matched / p.active) * 1000) / 10 : 0;
+        const label = PORTAL_LABELS[p.portal] || p.portal;
+        return `<tr>
+          <td><strong>${esc(label)}</strong></td>
+          <td class="num">${fmtNum(p.active)}</td>
+          <td class="num">${p.added_24h > 0 ? '+' + fmtNum(p.added_24h) : '—'}</td>
+          <td class="num">${fmtNum(p.matched)}</td>
+          <td class="num"><span class="mini-bar"><i style="width:${Math.min(100, pct)}%"></i></span>${pct}%</td>
+          <td class="num">${fmtNum(p.pending_matcher)}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="sub">No listings yet</td></tr>';
+
+      const kinds = statsData.by_kind || [];
+      document.getElementById('kindStatsRow').innerHTML = kinds.map(k => `
+        <div class="stat-chip">
+          <span>${esc(KIND_LABELS[k.kind] || k.kind)}</span>
+          <b>${fmtNum(k.count)}</b>
+        </div>
+      `).join('');
+
+      const methods = statsData.by_method || [];
+      document.getElementById('methodStatsRow').innerHTML = methods.map(m => `
+        <div class="stat-chip">
+          <span>method: ${esc(m.method)}</span>
+          <b>${fmtNum(m.count)}</b>
+        </div>
+      `).join('');
     }
 
     function render() {
@@ -670,34 +856,46 @@
         renderDayButtons();
       }
 
-      // Pipeline run progress
-      const activePipe = state.active_pipeline;
-      const lastPipe = activePipe || state.runs.find(r => r.kind === 'pipeline');
-      document.getElementById('startBtn').style.display = activePipe ? 'none' : '';
-      document.getElementById('stopBtn').style.display = activePipe ? '' : 'none';
-      const modeGrid = document.querySelector('.mode-grid');
-      if (activePipe) {
-        const args = activePipe.args || [];
-        const inferred =
-          (activePipe.id.includes('finder') || (args.includes('--skip-collect') && !args.includes('--skip-finder')))
-            ? 'finder'
-            : (activePipe.id.includes('scrape') || args.includes('--skip-finder'))
-              ? 'scrape'
-              : 'full';
-        setRunMode(inferred);
-        modeGrid.style.opacity = '0.6';
-        modeGrid.style.pointerEvents = 'none';
+      // Active Pipelines (supports multiple concurrent lanes)
+      const activePipes = state.active_pipelines || (state.active_pipeline ? [state.active_pipeline] : []);
+      const badge = document.getElementById('pipeCountBadge');
+      if (activePipes.length > 0) {
+        badge.style.display = '';
+        badge.textContent = String(activePipes.length);
       } else {
-        modeGrid.style.opacity = '1';
-        modeGrid.style.pointerEvents = '';
+        badge.style.display = 'none';
       }
-      const modeTitle = runMode === 'finder' ? 'Match parcels' : runMode === 'scrape' ? 'Scrape only' : 'Full update';
-      document.getElementById('runNowSub').textContent = activePipe
-        ? `${modeTitle} · ${activePipe.summary}`
-        : lastPipe ? `Last run: ${lastPipe.status} (${lastPipe.duration_sec}s)` : 'Choose what to run';
+
+      const busyLanes = new Set(activePipes.map(p => p.lane || 'full'));
+      document.querySelectorAll('.mode-card').forEach(c => {
+        const m = c.dataset.mode;
+        const isRunning = busyLanes.has(m);
+        const isBlocked = (m === 'full' && busyLanes.size > 0) || busyLanes.has('full') || isRunning;
+        c.classList.toggle('busy', isBlocked && !isRunning);
+        const old = c.querySelector('.mode-running');
+        if (old) old.remove();
+        if (isRunning) {
+          const span = document.createElement('span');
+          span.className = 'mode-running';
+          span.textContent = 'Running';
+          c.appendChild(span);
+        }
+      });
+      if (busyLanes.has(runMode) || (runMode === 'full' && busyLanes.size > 0)) {
+        if (!busyLanes.has('full')) {
+          if (!busyLanes.has('scrape')) setRunMode('scrape');
+          else if (!busyLanes.has('finder')) setRunMode('finder');
+        }
+      }
+      updateStartButtonState();
+
+      const lastPipe = state.runs.find(r => r.kind === 'pipeline');
+      document.getElementById('runNowSub').textContent = activePipes.length > 0
+        ? `${activePipes.length} running · Scrape and Match can run in parallel`
+        : lastPipe ? `Last run: ${lastPipe.status} (${lastPipe.duration_sec}s)` : 'Scrape and Match can run in parallel';
 
       const errBanner = document.getElementById('pipeErrorBanner');
-      if (!activePipe && lastPipe && lastPipe.status === 'failed') {
+      if (activePipes.length === 0 && lastPipe && lastPipe.status === 'failed') {
         errBanner.style.display = '';
         document.getElementById('pipeErrorText').textContent = `Last run failed: ${lastPipe.summary}`;
         errBanner.dataset.runId = lastPipe.id;
@@ -705,61 +903,66 @@
         errBanner.style.display = 'none';
       }
 
-      const wrap = document.getElementById('progressWrap');
-      if (lastPipe && lastPipe.steps) {
-        wrap.style.display = '';
-        const pr = lastPipe.progress || {};
-        const hasCounts = pr.total > 0;
-        const pbarSec = document.getElementById('pbarSection');
-        const statGrid = document.getElementById('statGrid');
-        const liveTailWrap = document.getElementById('liveTailWrap');
-        const liveTail = document.getElementById('liveTail');
-
-        if (hasCounts) {
-          pbarSec.style.display = '';
-          statGrid.style.display = '';
-          const pct = lastPipe.status === 'done' ? 100 : (pr.percent || 0);
-          document.getElementById('pbarLabel').textContent =
-            lastPipe.status === 'running'
-              ? `Listing #${pr.current_id || '…'} · ${pr.done} of ${pr.total}`
-              : `Completed ${pr.done} of ${pr.total}`;
-          document.getElementById('pbarPct').textContent = `${pct}%`;
-          const fill = document.getElementById('pbarFill');
-          fill.style.width = `${pct}%`;
-          fill.className = 'pbar-fill' + (lastPipe.status === 'done' ? ' done' : lastPipe.status === 'failed' ? ' failed' : '');
-
-          statGrid.innerHTML = `
-            <div class="stat-box"><div class="stat-label">Matched</div><div class="stat-val">${pr.matched || 0} <span class="sub">(${pr.parcels_written || 0} parcels)</span></div></div>
-            <div class="stat-box"><div class="stat-label">Speed</div><div class="stat-val">${pr.sec_per_item != null ? pr.sec_per_item + 's / ad' : '—'}</div></div>
-            <div class="stat-box"><div class="stat-label">Elapsed</div><div class="stat-val">${fmtDur(lastPipe.duration_sec)}</div></div>
-            <div class="stat-box"><div class="stat-label">ETA</div><div class="stat-val">${lastPipe.status === 'running' ? fmtDur(pr.eta_sec) : 'Done'}</div></div>
-          `;
-        } else {
-          pbarSec.style.display = 'none';
-          statGrid.style.display = 'none';
-        }
-
-        if (pr.recent && pr.recent.length > 0 && lastPipe.status === 'running') {
-          liveTailWrap.style.display = '';
-          liveTail.innerHTML = pr.recent.map(l => {
+      const activeWrap = document.getElementById('activePipesWrap');
+      if (activePipes.length > 0) {
+        activeWrap.style.display = '';
+        activeWrap.innerHTML = activePipes.map(p => {
+          const lane = p.lane || 'full';
+          const laneTitle = LANE_LABELS[lane] || lane;
+          const pr = p.progress || {};
+          const hasCounts = pr.total > 0;
+          const pct = pr.percent || 0;
+          const stepsHtml = p.steps ? Object.entries(STEP_NAMES).map(([k, label]) => {
+            const st = p.steps[k] || { status: 'pending' };
+            return `<div class="p-step ${esc(st.status)}">
+              <span class="dot"></span>
+              <span>${esc(label)}${st.duration_sec != null ? ' · ' + Math.round(st.duration_sec) + 's' : ''}</span>
+            </div>`;
+          }).join('') : '';
+          const tailHtml = (pr.recent && pr.recent.length > 0) ? pr.recent.map(l => {
             const { cls, tag } = classifyLogLine(l);
-            const badge = tag ? `<span class="log-tag ${cls}">${tag}</span>` : '';
-            return `<span class="log-line ${cls}">${badge}${esc(l)}</span>`;
-          }).join('');
-          liveTail.scrollTop = liveTail.scrollHeight;
-        } else {
-          liveTailWrap.style.display = 'none';
-        }
-
-        document.getElementById('progressSteps').innerHTML = Object.entries(STEP_NAMES).map(([k, label]) => {
-          const st = lastPipe.steps[k] || { status: 'pending' };
-          return `<div class="p-step ${esc(st.status)}">
-            <span class="dot"></span>
-            <span>${esc(label)}${st.duration_sec != null ? ' · ' + Math.round(st.duration_sec) + 's' : ''}</span>
+            const b = tag ? `<span class="log-tag ${cls}">${tag}</span>` : '';
+            return `<span class="log-line ${cls}">${b}${esc(l)}</span>`;
+          }).join('') : '';
+          const logId = p.id || p.container || 'landgis-pipeline';
+          return `<div class="card">
+            <div class="card-head">
+              <div class="title-group">
+                <span class="lane-badge"><span class="dot"></span>${esc(laneTitle)}</span>
+                <div>
+                  <div class="h2">${esc(p.summary || 'Running…')}</div>
+                  <div class="sub mono">${esc(p.container || p.id)} · ${fmtDur(p.duration_sec)}</div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <button class="btn ghost" onclick="openPipelineLog('${esc(logId)}')">Logs →</button>
+                <button class="btn danger" onclick="stopPipeline('${esc(lane)}')">Stop</button>
+              </div>
+            </div>
+            ${hasCounts ? `
+              <div style="margin-top:14px;">
+                <div class="pbar-head">
+                  <strong>Listing #${pr.current_id || '…'} · ${fmtNum(pr.done)} of ${fmtNum(pr.total)}</strong>
+                  <span class="sub mono">${pct}%</span>
+                </div>
+                <div class="pbar-track" style="margin-top:6px;">
+                  <div class="pbar-fill" style="width:${pct}%"></div>
+                </div>
+              </div>
+              <div class="stat-grid" style="margin-top:10px;">
+                <div class="stat-box"><div class="stat-label">Matched</div><div class="stat-val">${fmtNum(pr.matched || 0)} <span class="sub">(${fmtNum(pr.parcels_written || 0)} parcels)</span></div></div>
+                <div class="stat-box"><div class="stat-label">Speed</div><div class="stat-val">${pr.sec_per_item != null ? pr.sec_per_item + 's / ad' : '—'}</div></div>
+                <div class="stat-box"><div class="stat-label">Elapsed</div><div class="stat-val">${fmtDur(p.duration_sec)}</div></div>
+                <div class="stat-box"><div class="stat-label">ETA</div><div class="stat-val">${fmtDur(pr.eta_sec)}</div></div>
+              </div>
+            ` : ''}
+            ${stepsHtml ? `<div class="progress-steps" style="margin-top:12px;">${stepsHtml}</div>` : ''}
+            ${tailHtml ? `<div class="live-tail" style="margin-top:10px;">${tailHtml}</div>` : ''}
           </div>`;
         }).join('');
       } else {
-        wrap.style.display = 'none';
+        activeWrap.style.display = 'none';
+        activeWrap.innerHTML = '';
       }
 
       // History
@@ -823,18 +1026,26 @@
     function openLastPipeLog() {
       const rid = document.getElementById('pipeErrorBanner').dataset.runId;
       if (!rid) return;
-      showTab('logs', document.querySelectorAll('.tab')[2]);
-      pickRun(rid);
+      openPipelineLog(rid);
     }
 
-    async function stopPipeline() {
-      await api('/api/pipeline/stop', { method: 'POST' });
-      showToast('Stopping pipeline…');
+    function openPipelineLog(runId) {
+      showTab('logs', document.querySelectorAll('.tab')[3]);
+      pickRun(runId);
+    }
+
+    async function stopPipeline(lane) {
+      await api('/api/pipeline/stop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(lane ? { lane } : {}),
+      });
+      showToast(lane ? `Stopping ${LANE_LABELS[lane] || lane}…` : 'Stopping pipeline…');
       refresh();
     }
 
     function openLogs(key, label) {
-      showTab('logs', document.querySelectorAll('.tab')[2]);
+      showTab('logs', document.querySelectorAll('.tab')[3]);
       logTarget = { type: 'journal', id: key, label };
       document.querySelectorAll('#logPills .pill').forEach(p => {
         p.classList.toggle('active', p.textContent.toLowerCase().includes(label.split(' ')[0].toLowerCase()));
