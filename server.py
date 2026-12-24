@@ -812,7 +812,29 @@ WantedBy=timers.target
         return {"ok": True, "schedule": self.get_schedule()}
 
     def _parse_external_container(self, cname: str) -> dict[str, Any]:
-        _, logs = run_cmd(["podman", "logs", "--tail", "300", cname], timeout=8)
+        _, logs = run_cmd(["podman", "logs", cname], timeout=12)
+        _, started_raw = run_cmd(
+            ["podman", "inspect", "-f", "{{.State.StartedAt}}", cname], timeout=5
+        )
+        total_elapsed = 0.0
+        if started_raw:
+            try:
+                # e.g. 2026-12-21 22:45:29.699874017 +0200 EET or ISO8601
+                m_ts = re.match(
+                    r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?",
+                    started_raw.strip(),
+                )
+                if m_ts:
+                    tz = m_ts.group(3) or "Z"
+                    if tz == "Z":
+                        tz = "+00:00"
+                    elif len(tz) == 5:
+                        tz = tz[:3] + ":" + tz[3:]
+                    dt = datetime.fromisoformat(f"{m_ts.group(1)}T{m_ts.group(2)}{tz}")
+                    total_elapsed = max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds())
+            except Exception:
+                pass
+
         lane = self._infer_lane(cname=cname)
         steps = {
             s: {"status": "pending", "duration_sec": None, "stats": ""}
@@ -833,7 +855,7 @@ WantedBy=timers.target
         batch_offset = 0
         cum_matched = cum_parcels = cum_errors = 0
         last_bm = last_bp = last_be = 0
-        elapsed = 0.0
+        batch_elapsed = 0.0
         summary = f"Running ({cname})"
 
         for line in logs.splitlines():
@@ -859,10 +881,12 @@ WantedBy=timers.target
                 last_bm = int(m_p.group(4))
                 last_bp = int(m_p.group(5))
                 last_be = int(m_p.group(6))
-                elapsed = float(m_p.group(7))
+                batch_elapsed = float(m_p.group(7))
                 total = prog["total"] or b_total
                 done = min(total, batch_offset + b_done)
-                sec_per = round(elapsed / max(1, b_done), 2)
+                elapsed_for_rate = total_elapsed if total_elapsed > 60 and done > 0 else batch_elapsed
+                denom = done if (total_elapsed > 60 and done > 0) else max(1, b_done)
+                sec_per = round(elapsed_for_rate / max(1, denom), 2)
                 eta = int(max(0, total - done) * sec_per) if total > done else 0
                 prog["done"] = done
                 prog["total"] = total
@@ -900,7 +924,7 @@ WantedBy=timers.target
             "kind": "pipeline",
             "trigger": "active",
             "status": "running",
-            "duration_sec": round(elapsed, 1),
+            "duration_sec": round(total_elapsed or batch_elapsed, 1),
             "steps": steps,
             "progress": prog,
             "summary": summary,
